@@ -1,0 +1,39 @@
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Subject: [PATCH] drm/nouveau/sched: adapt to backported drm_sched_init_args
+
+Some distribution 6.12 LTS kernels (such as Debian 6.12.118+) backport
+struct drm_sched_init_args into <drm/gpu_scheduler.h>. Adapt
+nouveau_sched_init() when building 6.12 nouveau sources against headers
+with drm_sched_init_args.
+
+---
+diff --git a/drivers/gpu/drm/nouveau/nouveau_sched.c b/drivers/gpu/drm/nouveau/nouveau_sched.c
+index 390c2cc..8ed1cfd 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.c
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.c
+@@ -417,10 +417,21 @@ nouveau_sched_init(struct nouveau_sched *sched, struct nouveau_drm *drm,
+ 		sched->wq = wq;
+ 	}
+ 
+-	ret = drm_sched_init(drm_sched, &nouveau_sched_ops, wq,
+-			     NOUVEAU_SCHED_PRIORITY_COUNT,
+-			     credit_limit, 0, timeout,
+-			     NULL, NULL, "nouveau_sched", drm->dev->dev);
++	{
++		struct drm_sched_init_args args = {
++			.ops = &nouveau_sched_ops,
++			.submit_wq = wq,
++			.num_rqs = NOUVEAU_SCHED_PRIORITY_COUNT,
++			.credit_limit = credit_limit,
++			.hang_limit = 0,
++			.timeout = timeout,
++			.timeout_wq = NULL,
++			.score = NULL,
++			.name = "nouveau_sched",
++			.dev = drm->dev->dev,
++		};
++		ret = drm_sched_init(drm_sched, &args);
++	}
+ 	if (ret)
+ 		goto fail_wq;
+ 

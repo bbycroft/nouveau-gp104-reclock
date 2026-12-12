@@ -1,0 +1,658 @@
+From 396366ee429e1484e979eb4d6c3c3c69280dbf0a Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:58 +1300
+Subject: [PATCH 17/41] drm/nouveau/pmu/gp102: add PMU VOLT policy setup and
+ PMU-I2C RPC
+
+Parse Pascal VBIOS VOLT_RAIL, VOLT_DEVICE, and VOLT_POLICY tables (and
+default reliability limit VFE entry) into the R580 PMU SuperSurface,
+expose gp102_pmu_volt_{bounds,get,set}() via Unit 0x0e VOLT RPCs
+checking flcnStatus directly on completion, and restore boot NVVDD PWM
+on teardown.
+
+Also add gp102_pmu_i2c_rd16() (PMU Unit 0x01 I2C RPC) for reading
+Level-2-protected PMGR I2C devices such as the INA3221 power monitor.
+---
+ include/nvkm/subdev/pmu.h |   5 +
+ nvkm/subdev/pmu/gp102.c   | 504 +++++++++++++++++++++++++++++++++++++-
+ nvkm/subdev/pmu/gp102.h   |  26 ++
+ 3 files changed, 534 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index 72786c7..4915765 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -55,6 +55,11 @@ bool nvkm_pmu_has_boot_late(struct nvkm_pmu *pmu);
+ bool gp102_pmu_r580_ready(struct nvkm_subdev *subdev);
+ bool gp102_pmu_is_alive(struct nvkm_pmu *pmu);
+ int gp102_pmu_acr_bootstrap(struct nvkm_pmu *pmu, u32 falcon_id);
++int gp102_pmu_volt_bounds(struct nvkm_pmu *pmu, u32 *min_uv, u32 *max_uv);
++int gp102_pmu_volt_get(struct nvkm_pmu *pmu, u32 *uv);
++int gp102_pmu_volt_set(struct nvkm_pmu *pmu, u32 uv);
++int gp102_pmu_i2c_rd16(struct nvkm_pmu *pmu, u8 port, u8 addr7, u8 reg,
++		       u16 *val);
+ int gp102_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gp10b_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index 7206f5c..b530ea0 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -201,6 +201,191 @@ pmu_wr_dmem(struct nvkm_falcon *falcon, u32 addr, u32 val)
+ 	nvkm_falcon_wr32(falcon, 0x1c4, val);
+ }
+ 
++static u32
++gp102_f32_to_u32(u32 bits)
++{
++	int exp;
++	u32 mant;
++
++	if (bits & BIT(31))
++		return 0;
++	exp = ((bits >> 23) & 0xff) - 127;
++	if (exp < 0 || exp >= 31)
++		return 0;
++	mant = (bits & 0x7fffff) | BIT(23);
++	if (exp >= 23)
++		return mant << (exp - 23);
++	return mant >> (23 - exp);
++}
++
++static u8
++gp102_gpio_out_hw_to_pwm_src(u8 out_hw)
++{
++	switch (out_hw) {
++	case 0x5c:
++		return 2; /* PMGR_FAN */
++	case 0x5d:
++		return 4; /* THERM_VID_PWM_0 */
++	case 0x5e:
++		return 5; /* THERM_VID_PWM_1 */
++	case 0x80:
++		return 3; /* THERM_PWM */
++	case 0x84:
++		return 1; /* PMGR_PWM */
++	default:
++		return 4;
++	}
++}
++
++static void
++gp102_pmu_parse_volt_bios(struct gp102_pmu *pmu, struct gp102_volt_cfg *cfg)
++{
++	struct nvkm_bios *bios = pmu->base.subdev.device->bios;
++	struct dcb_gpio_func gpio;
++	struct bit_entry bit;
++	u32 vd, ent, pwm_hz;
++	u16 gent;
++	u8 ver, hdr, esz, cnt, gver, glen;
++
++	cfg->min_uv = 300000;
++	cfg->max_uv = 1300000;
++	cfg->base_uv = 300000;
++	cfg->scale_uv = 1000000;
++	cfg->period = 160;
++	cfg->step_uv = 6250;
++	cfg->rel_max_uv = 1068750;
++	cfg->rel_max_decoded = false;
++	cfg->vmin_uv = 625000;
++	cfg->switch_us = 128;
++	cfg->pwm_source = 4;
++	cfg->rail_cnt = 1;
++	cfg->rel_limit_idx = 0;
++	cfg->alt_rel_limit_idx = 1;
++	cfg->ov_limit_idx = 3;
++	cfg->volt_dev_idx_def = 0;
++	cfg->vmin_limit_idx = 4;
++	cfg->volt_margin_idx = 0xff;
++	cfg->policy_type = 1; /* SINGLE_RAIL */
++	cfg->policy_rail_idx = 0;
++	cfg->valid = false;
++
++	if (!bios || bit_entry(bios, 'P', &bit) || bit.length < 0x70)
++		return;
++	vd = nvbios_rd32(bios, bit.offset + 0x6c);
++	if (!vd)
++		return;
++	ver = nvbios_rd08(bios, vd + 0);
++	hdr = nvbios_rd08(bios, vd + 1);
++	esz = nvbios_rd08(bios, vd + 2);
++	cnt = nvbios_rd08(bios, vd + 3);
++	if (ver != 0x10 || esz < 0x18 || cnt == 0)
++		return;
++
++	ent = vd + hdr;
++	if (nvbios_rd08(bios, ent + 0) != 0x02) /* PWM */
++		return;
++	pwm_hz = nvbios_rd32(bios, ent + 4) & 0x00ffffff;
++	if (!pwm_hz)
++		return;
++
++	cfg->switch_us = nvbios_rd16(bios, ent + 2) ?: 128;
++	cfg->period    = DIV_ROUND_CLOSEST(108000000U, pwm_hz);
++	cfg->min_uv    = nvbios_rd32(bios, ent + 8);
++	cfg->max_uv    = nvbios_rd32(bios, ent + 12);
++	cfg->base_uv   = nvbios_rd32(bios, ent + 16) & 0x00ffffff;
++	cfg->scale_uv  = nvbios_rd32(bios, ent + 20);
++	if (cfg->period)
++		cfg->step_uv = cfg->scale_uv / cfg->period;
++
++	/* Derive PMU PWM source from DCB_GPIO_VID_PWM (0x81) output_hw_enum. */
++	gent = dcb_gpio_match(bios, 0, DCB_GPIO_VID_PWM, 0xff, &gver, &glen, &gpio);
++	if (gent && gver >= 0x40 && glen >= 3)
++		cfg->pwm_source = gp102_gpio_out_hw_to_pwm_src(nvbios_rd08(bios, gent + 2));
++
++	/* Parse BIT 'P' + 0x68: VOLT_RAIL v1.0 */
++	if (bit.length >= 0x6c) {
++		u32 rptr = nvbios_rd32(bios, bit.offset + 0x68);
++
++		if (rptr && nvbios_rd08(bios, rptr) == 0x10 &&
++		    nvbios_rd08(bios, rptr + 3) >= 1) {
++			u8 rhdr = nvbios_rd08(bios, rptr + 1);
++			u8 resz = nvbios_rd08(bios, rptr + 2);
++			u32 rent = rptr + rhdr;
++
++			cfg->rail_cnt = nvbios_rd08(bios, rptr + 3);
++			if (resz >= 11) {
++				cfg->rel_limit_idx = nvbios_rd08(bios, rent + 4);
++				cfg->alt_rel_limit_idx = nvbios_rd08(bios, rent + 5);
++				cfg->ov_limit_idx = nvbios_rd08(bios, rent + 6);
++				cfg->volt_dev_idx_def = nvbios_rd08(bios, rent + 7);
++				cfg->vmin_limit_idx = nvbios_rd08(bios, rent + 9);
++				cfg->volt_margin_idx = nvbios_rd08(bios, rent + 10);
++			}
++		}
++	}
++
++	/* Parse BIT 'P' + 0x20: VFE v3.0 equation limits for relLimit / vmin. */
++	if (bit.length >= 0x24) {
++		u32 vptr = nvbios_rd32(bios, bit.offset + 0x20);
++
++		if (vptr && nvbios_rd08(bios, vptr) == 0x30) {
++			u8 vhdr = nvbios_rd08(bios, vptr + 1);
++			u8 vsz = nvbios_rd08(bios, vptr + 2);
++			u8 vcnt = nvbios_rd08(bios, vptr + 3);
++			u8 qsz = nvbios_rd08(bios, vptr + 4);
++			u8 qcnt = nvbios_rd08(bios, vptr + 5);
++			u32 qbase = vptr + vhdr + vcnt * vsz;
++
++			if (qsz >= 24 && cfg->rel_limit_idx < qcnt) {
++				u32 qe = qbase + cfg->rel_limit_idx * qsz;
++
++				if (nvbios_rd08(bios, qe + 23) == 2) {
++					u32 uv = gp102_f32_to_u32(nvbios_rd32(bios, qe + 7));
++
++					if (uv >= 800000 && uv <= 1200000) {
++						cfg->rel_max_uv = uv;
++						cfg->rel_max_decoded = true;
++					}
++				}
++			}
++			if (qsz >= 24 && cfg->vmin_limit_idx < qcnt) {
++				u32 qe = qbase + cfg->vmin_limit_idx * qsz;
++
++				if (nvbios_rd08(bios, qe + 23) == 2) {
++					u32 uv = gp102_f32_to_u32(nvbios_rd32(bios, qe + 3));
++
++					if (uv >= 400000 && uv <= 900000)
++						cfg->vmin_uv = uv;
++				}
++			}
++		}
++	}
++
++	/* Parse BIT 'P' + 0x70: VOLT_POLICY v1.0 */
++	if (bit.length >= 0x74) {
++		u32 pptr = nvbios_rd32(bios, bit.offset + 0x70);
++
++		if (pptr && nvbios_rd08(bios, pptr) == 0x10 &&
++		    nvbios_rd08(bios, pptr + 3) >= 1) {
++			u8 phdr = nvbios_rd08(bios, pptr + 1);
++			u8 pesz = nvbios_rd08(bios, pptr + 2);
++
++			if (pesz >= 2) {
++				cfg->policy_type = nvbios_rd08(bios, pptr + phdr + 0);
++				cfg->policy_rail_idx = nvbios_rd08(bios, pptr + phdr + 1);
++			}
++		}
++	}
++
++	cfg->valid = true;
++
++	nvkm_info(&pmu->base.subdev,
++		  "VBIOS VOLT: pwm=%uHz(src=%u) period=%u base=%uuV scale=%uuV step=%uuV range=%u..%uuV rel=%uuV vmin=%uuV rails=%u pol=%u(rail=%u)\n",
++		  pwm_hz, cfg->pwm_source, cfg->period, cfg->base_uv, cfg->scale_uv,
++		  cfg->step_uv, cfg->min_uv, cfg->max_uv, cfg->rel_max_uv, cfg->vmin_uv,
++		  cfg->rail_cnt, cfg->policy_type, cfg->policy_rail_idx);
++}
++
+ static u32
+ gp102_active_gpc_mask(struct nvkm_device *device)
+ {
+@@ -427,6 +612,63 @@ gp102_pmu_post(struct gp102_pmu *pmu, u32 s, const u32 *pkt, int nw,
+ 	return ret;
+ }
+ 
++/* Caller holds nvkm_kmap on pmu->super_surface. Rewrites VOLT_RAIL and VOLT_POLICY
++ * configuration groups. False means the first dword did not read back.
++ */
++static bool
++gp102_pmu_write_objs(struct gp102_pmu *pmu)
++{
++	u32 obj_rail[64] = {
++		[0]  = 0x0012ff01, /* VOLT_RAIL BOARDOBJGRP_E32 header */
++		[1]  = 0x00000001, /* objMask = bit 0 */
++		[2]  = 0x00000001, /* railCount = 1 */
++		[4]  = 0x00000001, /* rail[0] present */
++		[8]  = 0x00000002, /* rail[0] type = LOGIC */
++		[10] = ((u32)pmu->volt_cfg.ov_limit_idx << 16) |
++		       pmu->volt_cfg.alt_rel_limit_idx,
++		[11] = ((pmu->volt_cfg.volt_margin_idx == 0xff ?
++			 0xffffU : (u32)pmu->volt_cfg.volt_margin_idx) << 16) |
++		       pmu->volt_cfg.vmin_limit_idx,
++		[12] = 0xffff0000U | pmu->volt_cfg.volt_dev_idx_def,
++		[14] = 0x00000001, /* voltDevMask = bit 0 */
++		[15] = 0x0000019f, /* leakagePwrEquIdx */
++		[23] = 0x00000157, /* dynamicPwrEquIdx */
++		[25] = 0xffff0000, /* adcDevMask + unused index */
++		[26] = 0x0000ffff,
++	};
++	u32 obj_policy[32] = {
++		[0] = 0x0014ff01, /* VOLT_POLICY BOARDOBJGRP_E32 header */
++		[1] = 0x00000001, /* objMask = bit 0 */
++		[2] = 0x00000001, /* policyCount = 1 */
++		[4] = pmu->volt_cfg.policy_type ?: 1,
++		[5] = pmu->volt_cfg.policy_rail_idx,
++	};
++	static const struct {
++		u32 addr, expect;
++		const char *name;
++	} meta[2] = {
++		{ GP102_PMU_R580_SS_OFFSET_VOLT_RAIL, 0x0012ff01, "VOLT_RAIL" },
++		{ GP102_PMU_R580_SS_OFFSET_VOLT_POLICY, 0x0014ff01, "VOLT_POLICY" },
++	};
++	const u32 *ptrs[2] = { obj_rail, obj_policy };
++	const int lens[2] = { ARRAY_SIZE(obj_rail), ARRAY_SIZE(obj_policy) };
++	int oi, j;
++
++	for (oi = 0; oi < 2; oi++) {
++		u32 got;
++
++		for (j = 0; j < lens[oi]; j++)
++			nvkm_wo32(pmu->super_surface, meta[oi].addr + j * 4, ptrs[oi][j]);
++		got = nvkm_ro32(pmu->super_surface, meta[oi].addr);
++		if (got != meta[oi].expect) {
++			nvkm_warn(&pmu->base.subdev, "PMU %s verify fail: %08x != %08x\n",
++				  meta[oi].name, got, meta[oi].expect);
++			return false;
++		}
++	}
++	return true;
++}
++
+ int
+ gp102_pmu_step(struct gp102_pmu *pmu, u32 *seq, u32 *ctl, u32 hint, u32 cmd,
+ 	       u32 at14, u32 tail, u32 at28, u32 at2c, const char *tag)
+@@ -471,6 +713,190 @@ gp102_pmu_alive_locked(struct gp102_pmu *pmu)
+ 	       !(nvkm_falcon_rd32(&pmu->base.falcon, NV_PFALCON_FALCON_CPUCTL) & 0x10);
+ }
+ 
++/* Caller holds pmu->lock. */
++static int
++gp102_pmu_volt_init_locked(struct gp102_pmu *pmu)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	/* VOLT_DEVICE_PWM (pwmSource=4 -> CSB 0x1340/0x1344 = BAR0 0x020340/0x020344,
++	 * rawPeriod=0xa0 (160 = 108MHz/675kHz), voltStep=6250uV, wired to GPIO[0] NVVDD VRM).
++	 */
++	u32 obj_1e4b50[20] = {
++		0x0013ff01, 0x00000001, 0x00000001, 0x00000000,
++		0x00000003, 0x00000000, 0x00000080, 0x000493e0,
++		0x0013d620, 0x0000186a, 0x00000000, 0x000000a0,
++		0x000493e0, 0x000f4240, 0x00000004, 0x000000ff,
++		0xffffffff, 0x00000000, 0x00000000, 0x00000000,
++	};
++	u32 ctl, seq;
++	int i, ret;
++
++	if (!gp102_pmu_alive_locked(pmu))
++		return -ENODEV;
++
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++
++	if (!pmu->volt_cfg.valid)
++		gp102_pmu_parse_volt_bios(pmu, &pmu->volt_cfg);
++	obj_1e4b50[6]  = pmu->volt_cfg.switch_us;
++	obj_1e4b50[7]  = pmu->volt_cfg.min_uv;
++	obj_1e4b50[8]  = pmu->volt_cfg.max_uv;
++	obj_1e4b50[9]  = pmu->volt_cfg.step_uv;
++	obj_1e4b50[11] = pmu->volt_cfg.period;
++	obj_1e4b50[12] = pmu->volt_cfg.base_uv;
++	obj_1e4b50[13] = pmu->volt_cfg.scale_uv;
++	obj_1e4b50[14] = pmu->volt_cfg.pwm_source;
++
++	nvkm_kmap(pmu->super_surface);
++	if (!gp102_pmu_write_objs(pmu)) {
++		nvkm_done(pmu->super_surface);
++		return -EIO;
++	}
++	for (i = 0; i < ARRAY_SIZE(obj_1e4b50); i++)
++		nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_VOLT_DEVICE + i * 4, obj_1e4b50[i]);
++	nvkm_done(pmu->super_surface);
++	nvkm_wr32(device, 0x70000, 1);
++	nvkm_rd32(device, 0x70000);
++
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x78, 0x00010c0e, 0x00000e00,
++			     0x12, 0, 0, "VOLT_RAIL");
++	if (ret)
++		return ret;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x78, 0x00010c0e, 0x00000e00,
++			     0x13, 0, 0, "VOLT_DEV");
++	if (ret)
++		return ret;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x48, 0x00010c0e, 0x00000e00,
++			     0x14, 0, 0, "VOLT_POL");
++	if (ret)
++		return ret;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x28, 0x00010c0e, 0x00030e00,
++			     0, 0, 0, "VOLT_LOAD");
++	if (ret)
++		return ret;
++	/* 2nd VOLT_RAIL SET after VOLT_LOAD triggers voltRailDynamicUpdate */
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x78, 0x00010c0e, 0x00000e00,
++			     0x12, 0, 0, "VOLT_RAIL2");
++	if (ret)
++		return ret;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x30, 0x00010c0e, 0x00040e00,
++			     0, 0, 0, "VOLT_GET");
++	if (ret)
++		return ret;
++
++	pmu->volt_inited = true;
++	return 0;
++}
++
++static int
++gp102_pmu_volt_set_uv(struct gp102_pmu *pmu, u32 uv)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	u32 pkt[64];
++	u32 ctl, seq, s;
++	int ret;
++
++	mutex_lock(&pmu->lock);
++	if (!gp102_pmu_alive_locked(pmu)) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (!pmu->volt_inited) {
++		ret = gp102_pmu_volt_init_locked(pmu);
++		if (ret)
++			goto out;
++	}
++
++	s = gp102_pmu_cur_seq(pmu);
++	memset(pkt, 0, sizeof(pkt));
++	pkt[0] = s;
++	pkt[1] = 0xf0;
++	pkt[2] = 0x00010c0e | (((s + 1) & 0xff) << 24);
++	pkt[3] = 0;
++	pkt[4] = 0x14;
++	pkt[5] = 0x00020e00; /* unit 0x0e, func 0x02 = VOLT_SET_VOLTAGE */
++	pkt[6] = 0;
++	pkt[9] = 1;          /* clientID = 1 (PERF_CORE_VF_SEQ -> policyIdx 0) */
++	pkt[10] = 1;         /* numRails = 1 */
++	pkt[11] = 0;         /* item[0].railIdx = 0 */
++	pkt[12] = uv;        /* item[0].voltageuV */
++	pkt[13] = uv;        /* item[0].voltageMinNoiseUnawareuV */
++	ret = gp102_pmu_post(pmu, s, pkt, 56, "VOLT_SET", &ctl);
++	if (!ret) {
++		u32 o = 0x8200 + s * 0x800, st2, tm2;
++
++		nvkm_kmap(pmu->super_surface);
++		st2 = nvkm_ro32(pmu->super_surface, o + 0x18);
++		tm2 = nvkm_ro32(pmu->super_surface, o + 0x20);
++		nvkm_done(pmu->super_surface);
++		nvkm_debug(subdev, "PMU VOLT_SET %uuV ctl=%08x stat=%08x time=%u vid1=%08x\n",
++			   uv, nvkm_falcon_rd32(falcon, 0x100), st2, tm2,
++			   nvkm_rd32(device, 0x020344));
++		if (st2 & 0xff00) {
++			seq = s;
++			gp102_pmu_step(pmu, &seq, &ctl, 0x30, 0x00010c0e,
++				       0x00040e00, 0, 0, 0, "VOLT_GET");
++			ret = -EIO;
++		}
++		if (nvkm_falcon_rd32(falcon, 0x100) & 0x10)
++			ret = -EIO;
++	}
++out:
++	mutex_unlock(&pmu->lock);
++	return ret;
++}
++
++int
++gp102_pmu_i2c_rd16(struct nvkm_pmu *base, u8 port, u8 addr7, u8 reg, u16 *val)
++{
++	struct gp102_pmu *pmu;
++	u32 pkt[16] = {};
++	u32 s, ctl, rstat, raw;
++	int ret;
++
++	if (!val || !gp102_pmu_is_alive(base))
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++
++	mutex_lock(&pmu->lock);
++	if (!gp102_pmu_alive_locked(pmu)) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	s = gp102_pmu_cur_seq(pmu);
++	pkt[0] = s;
++	pkt[1] = 0x48;
++	pkt[2] = 0x00010c01 | (((s + 1) & 0xff) << 24);
++	pkt[4] = 0x14;
++	pkt[5] = 0x00010100; /* unit 0x01 (I2C), func 0x01 (RX_QUEUE) */
++	pkt[9] = (2U << 16) | ((u32)addr7 << 1); /* i2cAddress | (size << 16) */
++	pkt[10] = ((u32)(port & 0x1f) << 12) | 0x0000002f; /* HW I2C, 7b addr, 1B idx, S+RS+P */
++	pkt[11] = reg;
++	pkt[12] = 0; /* segment */
++
++	ret = gp102_pmu_post(pmu, s, pkt, 14, "I2C_RX", &ctl);
++	if (!ret) {
++		u32 o = 0x8200 + s * 0x800;
++
++		nvkm_kmap(pmu->super_surface);
++		rstat = nvkm_ro32(pmu->super_surface, o + 0x18);
++		raw = nvkm_ro32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_I2C_RX_QUEUE);
++		nvkm_done(pmu->super_surface);
++		if ((rstat >> 8) & 0xff)
++			ret = -EIO;
++		else
++			*val = be16_to_cpu((__force __be16)(raw & 0xffff));
++	}
++out:
++	mutex_unlock(&pmu->lock);
++	return ret;
++}
++
+ bool
+ gp102_pmu_is_alive(struct nvkm_pmu *base)
+ {
+@@ -482,6 +908,65 @@ gp102_pmu_is_alive(struct nvkm_pmu *base)
+ 	return !READ_ONCE(pmu->stopping) && gp102_pmu_alive_locked(pmu);
+ }
+ 
++int
++gp102_pmu_volt_bounds(struct nvkm_pmu *base, u32 *min_uv, u32 *max_uv)
++{
++	struct gp102_pmu *pmu;
++
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return -ENODEV;
++	pmu = gp102_pmu(base);
++	if (!pmu->volt_cfg.valid)
++		gp102_pmu_parse_volt_bios(pmu, &pmu->volt_cfg);
++	if (min_uv)
++		*min_uv = pmu->volt_cfg.min_uv;
++	if (max_uv)
++		*max_uv = pmu->volt_cfg.max_uv;
++	return 0;
++}
++
++int
++gp102_pmu_volt_get(struct nvkm_pmu *base, u32 *uv)
++{
++	struct gp102_pmu *pmu;
++	struct nvkm_device *device;
++	u32 duty;
++
++	if (!base || !uv || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return -EINVAL;
++	pmu = gp102_pmu(base);
++	device = base->subdev.device;
++	if (!pmu->volt_cfg.valid)
++		gp102_pmu_parse_volt_bios(pmu, &pmu->volt_cfg);
++	duty = nvkm_rd32(device, 0x020344) & 0xfff;
++	*uv = pmu->volt_cfg.base_uv + duty * pmu->volt_cfg.step_uv;
++	return 0;
++}
++
++static u32
++gp102_pmu_eff_max_uv(const struct gp102_pmu *pmu)
++{
++	u32 cap = pmu->volt_cfg.rel_max_decoded ? pmu->volt_cfg.rel_max_uv : 1068750;
++
++	if (pmu->volt_cfg.valid && pmu->volt_cfg.max_uv)
++		cap = min(cap, pmu->volt_cfg.max_uv);
++	return min_t(u32, cap, 1080000);
++}
++
++int
++gp102_pmu_volt_set(struct nvkm_pmu *base, u32 uv)
++{
++	struct gp102_pmu *pmu;
++
++	if (!gp102_pmu_is_alive(base))
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++	uv = clamp_t(u32, uv, max_t(u32, pmu->volt_cfg.vmin_uv, 625000),
++		     gp102_pmu_eff_max_uv(pmu));
++	return gp102_pmu_volt_set_uv(pmu, uv);
++}
++
+ /* Pascal AVFS NAFLL domains: up to 6 GPCs (filtered by active fuse mask) + SYS + XBAR */
+ static int
+ gp102_collect_naflls(struct nvkm_device *device, u32 bases[8], int *ngpc_out)
+@@ -670,6 +1155,7 @@ gp102_pmu_boot_late(struct nvkm_pmu *base)
+ 	pmu_wr_dmem(falcon, 0xffd0, 0x002fbf00);
+ 	mutex_lock(&pmu->lock);
+ 	pmu->ls_seq = 0;
++	pmu->volt_inited = false;
+ 	{
+ 		u32 pkt[16] = {};
+ 		u32 s = gp102_pmu_cur_seq(pmu);
+@@ -775,9 +1261,21 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 	mutex_unlock(&pmu->lock);
+ 
+ 	if (pmu->super_surface && !(nvkm_falcon_rd32(falcon, 0x100) & 0x10)) {
+-		u32 plm_before, plm_after;
++		u32 vid1, plm_before, plm_after;
+ 
+ 
++		/* 3. Restore NVVDD PWM to boot voltage if we initialized/raised it
++		 * and verified MCLK returned to its boot rung.
++		 */
++		vid1 = nvkm_rd32(device, 0x020344);
++		if (pmu->volt_inited &&
++		    (vid1 & 0xfff) > (pmu->boot_vid1 & 0xfff)) {
++			u32 boot_uv = pmu->volt_cfg.base_uv +
++				      (pmu->boot_vid1 & 0xfff) * pmu->volt_cfg.step_uv;
++
++			gp102_pmu_volt_set_uv(pmu, boot_uv);
++			msleep(20);
++		}
+ 
+ 		/* 3b. Unload PMU PMGR, PERF, FAN & THERM policies cleanly before DETACH. */
+ 		mutex_lock(&pmu->lock);
+@@ -814,7 +1312,9 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 		nvkm_debug(subdev, "PMU fini: plm %08x->%08x sctl=%08x ref=%08x vid1=%08x\n",
+ 			   plm_before, plm_after, nvkm_falcon_rd32(falcon, 0x240),
+ 			   nvkm_rd32(device, 0x132024), nvkm_rd32(device, 0x020344));
++		pmu->volt_inited = false;
+ 		pmu->ls_seq = 0;
++		pmu->volt_cfg.valid = false;
+ 		nvkm_falcon_put(falcon, subdev);
+ 		mutex_unlock(&pmu->lock);
+ 		return;
+@@ -822,7 +1322,9 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 
+ 	mutex_lock(&pmu->lock);
+ 	gm200_flcn_disable(falcon);
++	pmu->volt_inited = false;
+ 	pmu->ls_seq = 0;
++	pmu->volt_cfg.valid = false;
+ 	nvkm_falcon_put(falcon, subdev);
+ 	mutex_unlock(&pmu->lock);
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index a1e3bb8..b82ca12 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -93,6 +93,30 @@
+ #define SEQ_OP_END                      0x00020016
+ #define SEQ_OP_WR_BURST(npairs)         (((1 + 2 * (npairs)) << 16) | 0x21)
+ 
++struct gp102_volt_cfg {
++	u32 min_uv;
++	u32 max_uv;
++	u32 base_uv;
++	u32 scale_uv;
++	u32 period;
++	u32 step_uv;
++	u32 rel_max_uv;
++	bool rel_max_decoded;
++	u32 vmin_uv;
++	u16 switch_us;
++	u8 pwm_source;
++	u8 rail_cnt;
++	u8 rel_limit_idx;
++	u8 alt_rel_limit_idx;
++	u8 ov_limit_idx;
++	u8 volt_dev_idx_def;
++	u8 vmin_limit_idx;
++	u8 volt_margin_idx;
++	u8 policy_type;
++	u8 policy_rail_idx;
++	bool valid;
++};
++
+ #define GP102_MAX_FAN_COOLERS		8
+ #define GP102_MAX_FAN_POLICIES		8
+ #define GP102_FAN_COOLER_WORDS		(4 + GP102_MAX_FAN_COOLERS * 20)
+@@ -104,6 +128,7 @@ struct gp102_pmu {
+ 	struct completion msg_done;
+ 	u32 os_ver;
+ 	u32 ls_seq;
++	bool volt_inited;
+ 	bool fan_inited;
+ 	bool stopping;
+ 	spinlock_t fan_lock;
+@@ -118,6 +143,7 @@ struct gp102_pmu {
+ 	u32 fan_cooler_base[GP102_FAN_COOLER_WORDS];
+ 	u32 boot_ref;
+ 	u32 boot_vid1;
++	struct gp102_volt_cfg volt_cfg;
+ };
+ 
+ /* Core PMU RPC and SuperSurface helpers (gp102.c) */
+-- 
+2.47.3
+

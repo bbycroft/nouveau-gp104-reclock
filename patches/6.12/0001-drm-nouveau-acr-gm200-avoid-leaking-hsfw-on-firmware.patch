@@ -1,0 +1,53 @@
+From 9c38c623f5fbd79ac0d7b619b9dbfe8cb2bb3416 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 28 Nov 2026 16:32:15 +1300
+Subject: [PATCH 01/41] drm/nouveau/acr/gm200: avoid leaking hsfw on firmware
+ load failure
+
+gm200_acr_hsfw_ctor() currently appends the newly allocated
+nvkm_acr_hsfw node to acr->hsfw before calling nvkm_falcon_fw_ctor_hs().
+If nvkm_falcon_fw_ctor_hs() fails (for example when firmware is missing
+or a multi-entry fwif table probes a newer version before falling back),
+the failed hsfw node remains linked on acr->hsfw with fw.name == NULL,
+causing later list walks and teardown in gm200_acr_dtor() to dereference
+an uninitialized firmware descriptor.
+
+Link hsfw onto acr->hsfw only after nvkm_falcon_fw_ctor_hs() succeeds,
+and free it on error.
+---
+ nvkm/subdev/acr/gm200.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gm200.c b/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gm200.c
+index 31079c9..e839a7a 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gm200.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gm200.c
+@@ -246,6 +246,7 @@ gm200_acr_hsfw_ctor(struct nvkm_acr *acr, const char *bl, const char *fw, const
+ 		    const struct nvkm_acr_hsf_fwif *fwif)
+ {
+ 	struct nvkm_acr_hsfw *hsfw;
++	int ret;
+ 
+ 	if (!(hsfw = kzalloc(sizeof(*hsfw), GFP_KERNEL)))
+ 		return -ENOMEM;
+@@ -253,9 +254,15 @@ gm200_acr_hsfw_ctor(struct nvkm_acr *acr, const char *bl, const char *fw, const
+ 	hsfw->falcon_id = fwif->falcon_id;
+ 	hsfw->boot_mbox0 = fwif->boot_mbox0;
+ 	hsfw->intr_clear = fwif->intr_clear;
+-	list_add_tail(&hsfw->head, &acr->hsfw);
+ 
+-	return nvkm_falcon_fw_ctor_hs(fwif->func, name, &acr->subdev, bl, fw, ver, NULL, &hsfw->fw);
++	ret = nvkm_falcon_fw_ctor_hs(fwif->func, name, &acr->subdev, bl, fw, ver, NULL, &hsfw->fw);
++	if (ret) {
++		kfree(hsfw);
++		return ret;
++	}
++
++	list_add_tail(&hsfw->head, &acr->hsfw);
++	return 0;
+ }
+ 
+ const struct nvkm_falcon_fw_func
+-- 
+2.47.3
+

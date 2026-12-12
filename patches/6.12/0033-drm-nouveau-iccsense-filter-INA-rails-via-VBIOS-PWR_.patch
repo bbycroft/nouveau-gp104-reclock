@@ -1,0 +1,184 @@
+From da99016a4a95892f20bf271f8da745a69557bbdf Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 13:43:45 +1300
+Subject: [PATCH 33/41] drm/nouveau/iccsense: filter INA rails via VBIOS
+ PWR_CHANNEL TOTAL_GPU
+
+Parse the VBIOS BIT 'P' PWR_CHANNEL table to identify the channels that contribute to TOTAL_GPU power rather than summing every INA3221 rail blindly. On 1458:3702 this excludes the downstream rail 1 and eliminates ~2 W of idle power double-counting.
+---
+ nvkm/subdev/iccsense/base.c | 131 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 131 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
+index 3f74cbc..8f37dfe 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
+@@ -25,6 +25,7 @@
+ 
+ #include <linux/math64.h>
+ #include <subdev/bios.h>
++#include <subdev/bios/bit.h>
+ #include <subdev/bios/extdev.h>
+ #include <subdev/bios/iccsense.h>
+ #include <subdev/bios/power_budget.h>
+@@ -253,6 +254,111 @@ nvkm_iccsense_get_sensor(struct nvkm_iccsense *iccsense, u8 id)
+ 	return nvkm_iccsense_create_sensor(iccsense, id);
+ }
+ 
++/*
++ * On Pascal+ VBIOSes with PWR_CHANNEL v2.0 (BIT 'P' + 0x3c), resolve the
++ * physical sensor channels contributing to TOTAL_GPU so downstream sub-rails
++ * (e.g. NVVDD on INA3221 ch1) are not double-counted alongside 12V inputs.
++ */
++static bool
++nvkm_iccsense_total_gpu_rails(struct nvkm_bios *bios, u8 *rail_mask,
++			      u8 max_devs)
++{
++	struct bit_entry bit;
++	u32 ch_off, pol_off, rel_base, active;
++	u8 ver, hsz, esz, ecnt, rsz, rcnt, tgp_ch = 0xff;
++	bool found = false;
++	int pass, i, j;
++
++	if (bit_entry(bios, 'P', &bit) || bit.version != 2 || bit.length < 0x40)
++		return false;
++
++	ch_off = nvbios_rd32(bios, bit.offset + 0x3c);
++	if (!ch_off)
++		return false;
++
++	ver  = nvbios_rd08(bios, ch_off + 0);
++	hsz  = nvbios_rd08(bios, ch_off + 1);
++	esz  = nvbios_rd08(bios, ch_off + 2);
++	ecnt = nvbios_rd08(bios, ch_off + 3);
++	rsz  = nvbios_rd08(bios, ch_off + 4);
++	rcnt = nvbios_rd08(bios, ch_off + 5);
++	if (ver != 0x20 || hsz < 6 || esz < 16 || !ecnt || ecnt > 32 ||
++	    rsz < 4 || rcnt > 32)
++		return false;
++
++	pol_off = nvbios_rd32(bios, bit.offset + 0x2c);
++	if (pol_off && nvbios_rd08(bios, pol_off) == 0x30) {
++		u8 phsz = nvbios_rd08(bios, pol_off + 1);
++		u8 pesz = nvbios_rd08(bios, pol_off + 2);
++		u8 pcnt = nvbios_rd08(bios, pol_off + 3);
++		u8 tgp_idx = phsz > 10 ? nvbios_rd08(bios, pol_off + 10) : 0xff;
++
++		if (phsz >= 0x25 && pesz >= 0x2e && tgp_idx < pcnt)
++			tgp_ch = nvbios_rd08(bios,
++					     pol_off + phsz + tgp_idx * pesz + 1);
++	}
++
++	if (tgp_ch >= ecnt) {
++		for (i = 0; i < ecnt; i++) {
++			u32 co = ch_off + hsz + i * esz;
++			u8 ct = nvbios_rd08(bios, co);
++
++			if ((ct == 0x01 || ct == 0x02) &&
++			    nvbios_rd08(bios, co + 1) == 0xf5) {
++				tgp_ch = i;
++				break;
++			}
++		}
++	}
++	if (tgp_ch >= ecnt)
++		return false;
++
++	rel_base = ch_off + hsz + ecnt * esz;
++	active = BIT(tgp_ch);
++	for (pass = 0; pass < 4; pass++) {
++		for (i = 0; i < ecnt; i++) {
++			u32 co;
++			u8 rfirst, rlast;
++
++			if (!(active & BIT(i)))
++				continue;
++			co = ch_off + hsz + i * esz;
++			if (nvbios_rd08(bios, co) != 0x02)
++				continue;
++			rfirst = nvbios_rd08(bios, co + 14);
++			rlast  = nvbios_rd08(bios, co + 15);
++			for (j = rfirst; j <= rlast && j < rcnt; j++) {
++				u32 ro = rel_base + j * rsz;
++				u8 ch = nvbios_rd08(bios, ro + 1);
++				s16 wt = (s16)nvbios_rd16(bios, ro + 2);
++
++				if (nvbios_rd08(bios, ro) == 0x01 && wt > 0 &&
++				    ch < ecnt)
++					active |= BIT(ch);
++			}
++		}
++	}
++
++	memset(rail_mask, 0, max_devs);
++	for (i = 0; i < ecnt; i++) {
++		u32 co;
++		u8 dev, prov;
++
++		if (!(active & BIT(i)))
++			continue;
++		co = ch_off + hsz + i * esz;
++		if (nvbios_rd08(bios, co) != 0x01)
++			continue;
++		dev  = nvbios_rd08(bios, co + 14);
++		prov = nvbios_rd08(bios, co + 15);
++		if (dev < max_devs && prov < 8) {
++			rail_mask[dev] |= BIT(prov);
++			found = true;
++		}
++	}
++	return found;
++}
++
+ static int
+ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
+ {
+@@ -260,6 +366,8 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
+ 	struct nvkm_bios *bios = subdev->device->bios;
+ 	struct nvbios_power_budget budget;
+ 	struct nvbios_iccsense stbl;
++	u8 tgp_mask[8] = {};
++	bool use_tgp = false;
+ 	int i, ret;
+ 
+ 	if (!bios)
+@@ -279,6 +387,26 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
+ 	if (nvbios_iccsense_parse(bios, &stbl) || !stbl.nr_entry)
+ 		return 0;
+ 
++	if (nvkm_iccsense_total_gpu_rails(bios, tgp_mask, ARRAY_SIZE(tgp_mask))) {
++		for (i = 0; i < stbl.nr_entry && i < ARRAY_SIZE(tgp_mask); ++i) {
++			struct pwr_rail_t *pwr_rail = &stbl.rail[i];
++			int r;
++
++			if (pwr_rail->mode != 1)
++				continue;
++			for (r = 0; r < pwr_rail->resistor_count; ++r) {
++				if (pwr_rail->resistors[r].uohm &&
++				    pwr_rail->resistors[r].enabled &&
++				    (tgp_mask[i] & BIT(r))) {
++					use_tgp = true;
++					break;
++				}
++			}
++			if (use_tgp)
++				break;
++		}
++	}
++
+ 	iccsense->data_valid = true;
+ 	for (i = 0; i < stbl.nr_entry; ++i) {
+ 		struct pwr_rail_t *pwr_rail = &stbl.rail[i];
+@@ -305,6 +433,9 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
+ 
+ 			if (!res->uohm || !res->enabled)
+ 				continue;
++			if (use_tgp && (i >= ARRAY_SIZE(tgp_mask) ||
++					!(tgp_mask[i] & BIT(r))))
++				continue;
+ 
+ 			switch (sensor->type) {
+ 			case NVBIOS_EXTDEV_INA209:
+-- 
+2.47.3
+

@@ -1,0 +1,663 @@
+From c4a21372fc96de2092c7abe4c1a76f733eff48e1 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Tue, 8 Dec 2026 21:56:52 +1300
+Subject: [PATCH 21/41] drm/nouveau/pmu/gp102: add PMU PMGR boardobj and
+ power-budget setup
+
+Add gp102_power.c with PMGR PWR_DEVICE/EQUATION/CHANNEL/POLICY BOARDOBJGRP builders and VBIOS power-budget parsing, wired into VFE/CLK init and PMU teardown.
+---
+ nvkm/subdev/pmu/Kbuild        |   1 +
+ nvkm/subdev/pmu/gp102.c       |   7 +
+ nvkm/subdev/pmu/gp102.h       |   3 +
+ nvkm/subdev/pmu/gp102_clk.c   |   1 +
+ nvkm/subdev/pmu/gp102_power.c | 584 ++++++++++++++++++++++++++++++++++
+ 5 files changed, 596 insertions(+)
+ create mode 100644 nvkm/subdev/pmu/gp102_power.c
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
+index 1ac01bf..3843230 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
+@@ -14,4 +14,5 @@ nvkm-y += nvkm/subdev/pmu/gm20b.o
+ nvkm-y += nvkm/subdev/pmu/gp102.o
+ nvkm-y += nvkm/subdev/pmu/gp102_therm.o
+ nvkm-y += nvkm/subdev/pmu/gp102_clk.o
++nvkm-y += nvkm/subdev/pmu/gp102_power.o
+ nvkm-y += nvkm/subdev/pmu/gp10b.o
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index 56f4db2..3faa147 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -1315,6 +1315,13 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 
+ 		/* 3b. Unload PMU PMGR, PERF, FAN & THERM policies cleanly before DETACH. */
+ 		mutex_lock(&pmu->lock);
++		if (pmu->pmgr_inited) {
++			u32 pseq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf, pctl;
++
++			gp102_pmu_step(pmu, &pseq, &pctl, 0x30, 0x00010c18, 0x00031800,
++				       0, 0, 0, "PMGR_UNLOAD");
++			pmu->pmgr_inited = false;
++		}
+ 		if (pmu->clk_inited) {
+ 			u32 seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf, ctl;
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index 57de3ad..bed24e8 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -220,6 +220,9 @@ void gp102_pmu_calc_slave_clks(struct gp102_pmu *pmu, u32 gpc_khz,
+ u32 gp102_pmu_max_gpc_ndiv(const struct gp102_pmu *pmu);
+ u32 gp102_pmu_gpc_cur_khz(struct nvkm_pmu *base);
+ 
++/* Board power policy and PMGR setup (gp102_power.c) */
++int gp102_pmu_pmgr_init_locked(struct gp102_pmu *pmu);
++
+ /* Thermal and fan policy (gp102_therm.c) */
+ void gp102_pmu_fan_init(struct gp102_pmu *pmu);
+ void gp102_pmu_fan_work(struct work_struct *work);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+index 9a58da9..0ef624d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+@@ -813,6 +813,7 @@ gp102_pmu_vfe_clk_init_locked(struct gp102_pmu *pmu)
+ 	pmu->clk_inited = true;
+ 	nvkm_info(subdev, "PMU VFE/CLK/NAFLL initialized from VBIOS (adc0=%08x lut_cfg=%08x)\n",
+ 		  nvkm_rd32(device, 0x1e0290), nvkm_rd32(device, 0x1e0254));
++	gp102_pmu_pmgr_init_locked(pmu);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c
+new file mode 100644
+index 0000000..7cbb332
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c
+@@ -0,0 +1,584 @@
++// SPDX-License-Identifier: MIT
++#include "gp102.h"
++
++#include <subdev/bios.h>
++#include <subdev/bios/bit.h>
++#include <subdev/bios/extdev.h>
++#include <subdev/clk.h>
++#include <subdev/i2c.h>
++
++static bool
++gp102_pmu_build_pmgr_groups(struct gp102_pmu *pmu)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_bios *bios = subdev->device->bios;
++	struct nvkm_memory *ring = pmu->super_surface;
++	struct bit_entry bit_P;
++	struct nvbios_extdev_func extdev;
++	u32 eq_off, dev_off, ch_off, pol_off;
++	u32 eq_mask = 0, dev_mask = 0, ch_mask = 0, chrel_mask = 0;
++	u32 pol_mask = 0, polrel_mask = 0;
++	u32 hw_thresh_mask = 0, hw_pmgr_mask = 0, hw_lim_mask = 0, domgrp_mask = 0;
++	u32 utils_mhz = 108;
++	u8 chrel_ch[32] = {};
++	u8 ch_type[32] = {}, ch_rfirst[32] = {}, ch_rlast[32] = {};
++	u32 ch_dep[32] = {};
++	u8 ver, hsz, esz, ecnt, rsz, rcnt;
++	int i, j, k;
++
++	if (!bios || bit_entry(bios, 'P', &bit_P) || bit_P.length < 0x44)
++		return false;
++
++	eq_off  = nvbios_rd32(bios, bit_P.offset + 0x40);
++	dev_off = nvbios_rd32(bios, bit_P.offset + 0x28);
++	ch_off  = nvbios_rd32(bios, bit_P.offset + 0x3c);
++	pol_off = nvbios_rd32(bios, bit_P.offset + 0x2c);
++	if (!eq_off || !dev_off || !ch_off || !pol_off)
++		return false;
++
++	/* 1. I2C_DEVICE (INA3221 from DCB EXTDEV) */
++	if (nvbios_extdev_find(bios, NVBIOS_EXTDEV_INA3221, &extdev))
++		return false;
++	{
++		struct nvkm_i2c_bus *i2c_bus = NULL;
++		u32 i2c_port = 2;
++
++		if (subdev->device->i2c)
++			i2c_bus = nvkm_i2c_bus_find(subdev->device->i2c,
++						    extdev.bus ? NVKM_I2C_BUS_SEC :
++								 NVKM_I2C_BUS_PRI);
++		if (i2c_bus)
++			i2c_port = i2c_bus->id;
++		gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_I2C_DEVICE, 0x10 + 0x10);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_I2C_DEVICE + 0x00, 0x002aff01);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_I2C_DEVICE + 0x04, 0x00020001);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_I2C_DEVICE + 0x08, 0x00000001);
++		nvkm_wo32(ring, 0x01b6f0 + 0x00, 0x0000004e);
++		nvkm_wo32(ring, 0x01b6f0 + 0x04, (u32)extdev.addr << 16);
++		nvkm_wo32(ring, 0x01b6f0 + 0x08, 0x00000c28);
++		nvkm_wo32(ring, 0x01b6f0 + 0x0c, i2c_port);
++	}
++
++	/* 2. PWR_EQUATION (BIT 'P' + 0x40) */
++	ver = nvbios_rd08(bios, eq_off);
++	hsz = nvbios_rd08(bios, eq_off + 1);
++	esz = nvbios_rd08(bios, eq_off + 2);
++	ecnt = min_t(u8, nvbios_rd08(bios, eq_off + 3), 32);
++	if (ver != 0x10 || esz < 0x19)
++		return false;
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_PWR_EQUATION, 0x10 + 32 * 0x30);
++	{
++		u8 max_slots = 0;
++
++		for (i = 0; i < ecnt; i++) {
++			u32 eo = eq_off + hsz + i * esz;
++			u32 dst = GP102_PMU_R580_SS_OFFSET_PWR_EQUATION + 0x10 + i * 0x30;
++			u8 et = nvbios_rd08(bios, eo);
++
++			if (et == 0x05) { /* LEAKAGE_DTCS12 -> PMU type 4 */
++				eq_mask |= BIT(i);
++				max_slots = i + 1;
++				nvkm_wo32(ring, dst + 0x00, 4);
++				nvkm_wo32(ring, dst + 0x04, (u32)nvbios_rd16(bios, eo + 1) << 16);
++				nvkm_wo32(ring, dst + 0x08, (u32)nvbios_rd16(bios, eo + 3));
++				for (j = 0; j < 5; j++)
++					nvkm_wo32(ring, dst + 0x0c + j * 4,
++						  nvbios_rd32(bios, eo + 5 + j * 4));
++			} else if (et == 0x03) { /* BA1X_SCALE -> PMU type 2 */
++				u32 ref_uv = nvbios_rd32(bios, eo + 5);
++				u32 ba2mw  = nvbios_rd32(bios, eo + 9);
++				u32 gpc2   = nvbios_rd16(bios, eo + 13);
++				u32 utils  = nvbios_rd16(bios, eo + 15);
++				u32 ref_mv = ref_uv / 1000;
++				u64 den = (u64)gpc2 * ref_mv * ref_mv;
++				u32 const_f = den ? div64_u64((u64)ba2mw * utils * 1000000ULL +
++							      den / 2, den) : 0;
++
++				if (utils)
++					utils_mhz = utils;
++				eq_mask |= BIT(i);
++				max_slots = i + 1;
++				nvkm_wo32(ring, dst + 0x00, 2);
++				nvkm_wo32(ring, dst + 0x04, const_f);
++				nvkm_wo32(ring, dst + 0x08, pmu->volt_cfg.max_uv ?: 1300000);
++			}
++		}
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_EQUATION + 0x00, 0x0026ff01);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_EQUATION + 0x04, max_slots);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_EQUATION + 0x08, eq_mask);
++	}
++
++	/* 3. PWR_DEVICE (BIT 'P' + 0x28) */
++	ver = nvbios_rd08(bios, dev_off);
++	hsz = nvbios_rd08(bios, dev_off + 1);
++	esz = nvbios_rd08(bios, dev_off + 2);
++	ecnt = min_t(u8, nvbios_rd08(bios, dev_off + 3), 16);
++	if (ver != 0x20 || esz < 0x15)
++		return false;
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_PWR_DEVICE, 0x20 + ecnt * 0x3f0);
++	for (i = 0; i < ecnt; i++) {
++		u32 eo = dev_off + hsz + i * esz;
++		u32 dst = GP102_PMU_R580_SS_OFFSET_PWR_DEVICE + 0x20 + i * 0x3f0;
++		u8 dt = nvbios_rd08(bios, eo);
++
++		if (dt == 0x01) { /* INA3221 -> PMU type 0x4e */
++			u8 i2c_idx = nvbios_rd08(bios, eo + 1);
++			u16 r0 = nvbios_rd16(bios, eo + 5);
++			u16 r1 = nvbios_rd16(bios, eo + 7);
++			u16 r2 = nvbios_rd16(bios, eo + 9);
++			u16 cfg = nvbios_rd16(bios, eo + 11);
++			u16 msk = nvbios_rd16(bios, eo + 13);
++
++			dev_mask |= BIT(i);
++			nvkm_wo32(ring, dst + 0x00, 0x4e);
++			nvkm_wo32(ring, dst + 0x04, 0x1000);
++			nvkm_wo32(ring, dst + 0x0c, 0x00010000 | i2c_idx);
++			nvkm_wo32(ring, dst + 0x10, 0x00010000 | ((u32)r0));
++			nvkm_wo32(ring, dst + 0x14, 0x00010000 | ((u32)r1));
++			nvkm_wo32(ring, dst + 0x18, ((u32)cfg << 16) | r2);
++			nvkm_wo32(ring, dst + 0x1c, msk);
++			nvkm_wo32(ring, dst + 0x20, 2);
++			nvkm_wo32(ring, dst + 0x24, 0x1000);
++		} else if (dt == 0x02) { /* BA13HW -> PMU type 0x07 */
++			u8 b1 = nvbios_rd08(bios, eo + 1);
++			u8 win = (b1 >> 4) & 0x3;
++			u8 eq_idx = nvbios_rd08(bios, eo + 12);
++			u32 cfg = 0xb0000000 | nvbios_rd08(bios, eo + 5);
++
++			dev_mask |= BIT(i);
++			nvkm_wo32(ring, dst + 0x00, 0x07);
++			nvkm_wo32(ring, dst + 0x04, 0x1000);
++			nvkm_wo32(ring, dst + 0x0c, 1 | ((u32)win << 8) | ((u32)eq_idx << 16));
++			nvkm_wo32(ring, dst + 0x14, cfg);
++			nvkm_wo32(ring, dst + 0x20, 0x1000);
++		}
++	}
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_DEVICE + 0x00, 0x0027ff01);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_DEVICE + 0x04, ecnt);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_DEVICE + 0x08, dev_mask);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_DEVICE + 0x0c, 1);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_DEVICE + 0x10, utils_mhz * 1000);
++
++	/* 4. PWR_CHANNEL + PWR_CHRELATIONSHIP (BIT 'P' + 0x3c) */
++	ver  = nvbios_rd08(bios, ch_off);
++	hsz  = nvbios_rd08(bios, ch_off + 1);
++	esz  = nvbios_rd08(bios, ch_off + 2);
++	ecnt = min_t(u8, nvbios_rd08(bios, ch_off + 3), 32);
++	rsz  = nvbios_rd08(bios, ch_off + 4);
++	rcnt = min_t(u8, nvbios_rd08(bios, ch_off + 5), 32);
++	if (ver != 0x20 || esz < 0x16 || rsz < 4)
++		return false;
++
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHRELATIONSHIP, 0x10 + 32 * 0x40);
++	{
++		u32 rel_base = ch_off + hsz + ecnt * esz;
++		u8 max_rslots = 0;
++
++		for (i = 0; i < rcnt; i++) {
++			u32 ro = rel_base + i * rsz;
++			u8 rt = nvbios_rd08(bios, ro);
++
++			if (rt == 0x01) { /* WEIGHT -> PMU type 0 */
++				u32 dst = GP102_PMU_R580_SS_OFFSET_PWR_CHRELATIONSHIP + 0x10 + i * 0x40;
++				s32 wt = (s16)nvbios_rd16(bios, ro + 2);
++
++				chrel_mask |= BIT(i);
++				max_rslots = i + 1;
++				chrel_ch[i] = nvbios_rd08(bios, ro + 1);
++				nvkm_wo32(ring, dst + 0x00, 0);
++				nvkm_wo32(ring, dst + 0x04, chrel_ch[i]);
++				nvkm_wo32(ring, dst + 0x08, (u32)wt);
++			}
++		}
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHRELATIONSHIP + 0x00, 0x00ffff01);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHRELATIONSHIP + 0x04, max_rslots);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHRELATIONSHIP + 0x08, chrel_mask);
++	}
++
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL, 0x30 + 32 * 0x150);
++	{
++		u8 max_cslots = 0;
++		u32 phys_mask = 0;
++
++		for (i = 0; i < ecnt; i++) {
++			u32 eo = ch_off + hsz + i * esz;
++			u8 ct = nvbios_rd08(bios, eo);
++
++			ch_type[i] = ct;
++			if (ct != 0x01 && ct != 0x02)
++				continue;
++
++			ch_mask |= BIT(i);
++			max_cslots = i + 1;
++			if (ct == 0x01) {
++				phys_mask |= BIT(i);
++				continue;
++			}
++			ch_rfirst[i] = nvbios_rd08(bios, eo + 14);
++			ch_rlast[i]  = nvbios_rd08(bios, eo + 15);
++			for (j = ch_rfirst[i]; j <= ch_rlast[i] && j < 32; j++) {
++				if (chrel_mask & BIT(j))
++					ch_dep[i] |= BIT(chrel_ch[j]);
++			}
++		}
++		for (k = 0; k < 4; k++) {
++			for (i = 0; i < ecnt; i++) {
++				if (ch_type[i] != 0x02)
++					continue;
++				for (j = 0; j < ecnt; j++)
++					if (ch_dep[i] & BIT(j))
++						ch_dep[i] |= ch_dep[j];
++			}
++		}
++		for (i = 0; i < ecnt; i++) {
++			u32 eo = ch_off + hsz + i * esz;
++			u32 dst = GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x30 + i * 0x150;
++			u8 ct = ch_type[i];
++
++			if (ct != 0x01 && ct != 0x02)
++				continue;
++			nvkm_wo32(ring, dst + 0x00, ct == 0x01 ? 3 : 1);
++			nvkm_wo32(ring, dst + 0x04, nvbios_rd08(bios, eo + 1));
++			nvkm_wo32(ring, dst + 0x0c, nvbios_rd32(bios, eo + 6));
++			nvkm_wo32(ring, dst + 0x18, 0x1000);
++			nvkm_wo32(ring, dst + 0x1c, nvbios_rd32(bios, eo + 10));
++			nvkm_wo32(ring, dst + 0x20, ch_dep[i]);
++			nvkm_wo32(ring, dst + 0x30,
++				  nvbios_rd08(bios, eo + 14) |
++				  ((u32)nvbios_rd08(bios, eo + 15) << 8));
++		}
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x00, 0x0028ff01);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x04, max_cslots);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x08, ch_mask);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x0c, 2);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x10, 0x00640000);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x14, 1);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x18, phys_mask);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x1c, ch_mask);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x20, 0xffffffff);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL + 0x24, 0x000000ff);
++	}
++
++	/* 5. PWR_POLICY + REL + VIOL (BIT 'P' + 0x2c) */
++	ver  = nvbios_rd08(bios, pol_off);
++	hsz  = nvbios_rd08(bios, pol_off + 1);
++	esz  = nvbios_rd08(bios, pol_off + 2);
++	ecnt = min_t(u8, nvbios_rd08(bios, pol_off + 3), 24);
++	if (ver != 0x30 || hsz < 0x25 || esz < 0x2e)
++		return false;
++
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY, 0xa0 + 24 * 0x1e0);
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY_RELATIONSHIP, 0x10 + 16 * 0x30);
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_PWR_VIOLATION, 0x10 + 0x30);
++
++	/* PWR_POLICY_RELATIONSHIP */
++	{
++		u8 pr_esz = nvbios_rd08(bios, pol_off + 8);
++		u8 pr_cnt = min_t(u8, nvbios_rd08(bios, pol_off + 9), 16);
++		u32 pr_base = pol_off + hsz + ecnt * esz;
++		u8 max_pr = 0;
++
++		for (i = 0; i < pr_cnt; i++) {
++			u32 ro = pr_base + i * pr_esz;
++			u8 rt = nvbios_rd08(bios, ro);
++
++			if (rt == 0x01) { /* WEIGHT -> PMU type 0 */
++				u32 dst = GP102_PMU_R580_SS_OFFSET_PWR_POLICY_RELATIONSHIP + 0x10 + i * 0x30;
++
++				polrel_mask |= BIT(i);
++				max_pr = i + 1;
++				nvkm_wo32(ring, dst + 0x00, 0);
++				nvkm_wo32(ring, dst + 0x04, nvbios_rd08(bios, ro + 1));
++				nvkm_wo32(ring, dst + 0x08, nvbios_rd16(bios, ro + 2));
++			}
++		}
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY_RELATIONSHIP + 0x00, 0x00ffff01);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY_RELATIONSHIP + 0x04, max_pr);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY_RELATIONSHIP + 0x08, polrel_mask);
++	}
++
++	/* PWR_VIOLATION */
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_VIOLATION + 0x00, 0x00ffff01);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_VIOLATION + 0x04, 1);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_VIOLATION + 0x08, 1);
++	nvkm_wo32(ring, 0x01ffb0 + 0x04, 0x011b0000);
++	nvkm_wo32(ring, 0x01ffb0 + 0x08, 0x00000100);
++	nvkm_wo32(ring, 0x01ffb0 + 0x0c, 0x061a8000);
++
++	/* PWR_POLICY entries */
++	{
++		u8 max_pslots = 0;
++		u16 base_period = nvbios_rd16(bios, pol_off + 4);
++		u16 min_period  = nvbios_rd16(bios, pol_off + 6);
++		u8 tgp_idx      = nvbios_rd08(bios, pol_off + 10);
++		u8 low_mult     = nvbios_rd08(bios, pol_off + 0x1e);
++		u8 edpp_idx     = nvbios_rd08(bios, pol_off + 0x20);
++
++		for (i = 0; i < ecnt; i++) {
++			u32 eo = pol_off + hsz + i * esz;
++			u32 dst = GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0xa0 + i * 0x1e0;
++			u8 cls = nvbios_rd08(bios, eo);
++			u8 ch  = nvbios_rd08(bios, eo + 1);
++			u32 lmin = nvbios_rd32(bios, eo + 2);
++			u32 lrat = nvbios_rd32(bios, eo + 6);
++			u32 lmax = nvbios_rd32(bios, eo + 10);
++			u8 pmu_type, unit = 1, smult = 0;
++
++			if (!cls || cls == 0x10)
++				continue;
++
++			switch (cls & 0x0f) {
++			case 0x0a: /* HW_THRESHOLD */
++				pmu_type = 0x0b;
++				if (cls == 0x0a)
++					unit = 5;
++				else if (cls == 0x2a)
++					unit = 2;
++				else
++					smult = 1;
++				hw_thresh_mask |= BIT(i);
++				if (cls == 0x2a)
++					hw_lim_mask |= BIT(i);
++				else
++					hw_pmgr_mask |= BIT(i);
++				break;
++			case 0x04: /* PROP_LIMIT */
++				pmu_type = 0x03;
++				domgrp_mask |= BIT(i);
++				break;
++			case 0x01: /* TOTAL_GPU */
++				pmu_type = 0x00;
++				domgrp_mask |= BIT(i);
++				break;
++			case 0x05: /* WORKLOAD_SINGLE_1X */
++				pmu_type = 0x04;
++				smult = 1;
++				domgrp_mask |= BIT(i);
++				break;
++			default:
++				continue;
++			}
++
++			u32 lcur = (pmu->pwr_cfg.valid &&
++				    (pmu->pwr_cfg.cap_pol_mask & BIT(i)) &&
++				    pmu->pwr_cfg.cur_mw) ? pmu->pwr_cfg.cur_mw : lrat;
++
++			nvkm_debug(subdev,
++				   "PMU PWR_POLICY[%d]: cls=0x%02x type=0x%02x ch=%u lim=%u/%u/%u mW (cur=%u)\n",
++				   i, cls, pmu_type, ch, lmin, lrat, lmax, lcur);
++
++			pol_mask |= BIT(i);
++			max_pslots = i + 1;
++
++			nvkm_wo32(ring, dst + 0x00, pmu_type);
++			nvkm_wo32(ring, dst + 0x04, ch | ((u32)unit << 8) |
++						    ((u32)smult << 16) | (1U << 24));
++			nvkm_wo32(ring, dst + 0x08, lmin);
++			nvkm_wo32(ring, dst + 0x0c, lmax);
++			nvkm_wo32(ring, dst + 0x10, lcur);
++			nvkm_wo32(ring, dst + 0x14, 0xffffffff);
++			nvkm_wo32(ring, dst + 0x18, 0xffffffff);
++			nvkm_wo32(ring, dst + 0x1c, 0x00000100);
++			nvkm_wo32(ring, dst + 0x20, lcur);
++			nvkm_wo32(ring, dst + 0x24, lcur);
++			nvkm_wo32(ring, dst + 0x28, 0x000000fe);
++			nvkm_wo32(ring, dst + 0x2c, lcur);
++			nvkm_wo32(ring, dst + 0x68, 0x00000100);
++			nvkm_wo32(ring, dst + 0x6c, 0xffffffff);
++			nvkm_wo32(ring, dst + 0x74, 0x000000fe);
++			nvkm_wo32(ring, dst + 0x78, 0xffffffff);
++
++			if (pmu_type == 0x0b) { /* HW_THRESHOLD */
++				u8 use_low = (cls == 0x2a) ? 1 : 0;
++
++				if (use_low)
++					nvkm_wo32(ring, dst + 0xc8, 1);
++				nvkm_wo32(ring, dst + 0xd0, 0x00ff0000);
++				nvkm_wo32(ring, dst + 0xd4, 0x08000100);
++				nvkm_wo32(ring, dst + 0xd8, 0x00001000);
++				nvkm_wo32(ring, dst + 0xe4, 0x00000194);
++				nvkm_wo32(ring, dst + 0xe8, 0xffff0000 | ch);
++			} else if (pmu_type == 0x03) { /* PROP_LIMIT */
++				nvkm_wo32(ring, dst + 0xc8,
++					  0x00000100 | ((u32)nvbios_rd08(bios, eo + 16) << 16));
++			} else if (pmu_type == 0x04) { /* WORKLOAD_SINGLE_1X */
++				nvkm_wo32(ring, dst + 0xcc, 0xff0000ff);
++			} else if (pmu_type == 0x00) { /* TOTAL_GPU */
++				u8 rfirst = nvbios_rd08(bios, eo + 16);
++				u8 rlast  = nvbios_rd08(bios, eo + 17);
++
++				nvkm_wo32(ring, dst + 0xb4, nvbios_rd32(bios, eo + 35));
++				nvkm_wo32(ring, dst + 0xb8, nvbios_rd16(bios, eo + 39));
++				nvkm_wo32(ring, dst + 0xf0, 0x00000100);
++				nvkm_wo32(ring, dst + 0x10c, 0x00000100);
++				nvkm_wo32(ring, dst + 0x110, rfirst | ((u32)rlast << 16));
++				nvkm_wo32(ring, dst + 0x114, 0x10000000);
++				nvkm_wo32(ring, dst + 0x118, 0x00001000);
++				nvkm_wo32(ring, dst + 0x138, 0x00001000);
++				nvkm_wo32(ring, dst + 0x13c, 0x00001000);
++				nvkm_wo32(ring, dst + 0x184, 0x00001000);
++				nvkm_wo32(ring, dst + 0x188, 0x00001000);
++			}
++		}
++
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x00, 0x0029ff01);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x04, max_pslots);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x08, pol_mask);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x0c, 0x00010130);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x10, low_mult | 0x0000ff00 |
++						 ((u32)tgp_idx << 16) | 0xff000000);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x14, 0xffff00ff | ((u32)edpp_idx << 16));
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x18, 0xffffffff);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x1c, 0xffffffff);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x20, 0xffffffff);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x24, base_period | ((u32)min_period << 16));
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x28, hw_thresh_mask);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x2c, hw_pmgr_mask);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x30, hw_lim_mask);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x34, domgrp_mask);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x4c, 0x000000ff);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x58, 0x00001000);
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0x88, 0x000000ff);
++	}
++
++	return true;
++}
++
++/* Caller holds pmu->lock. Sends Unit 0x13 func 0x0a (PERF_STATUS) so PMGR
++ * PWR_POLICY has live non-zero domain frequencies (kHz) for VF lookups.
++ */
++
++static bool gp102_pmu_parse_pwr_bios(struct gp102_pmu *pmu);
++
++int
++gp102_pmu_pmgr_init_locked(struct gp102_pmu *pmu)
++{
++	static const struct {
++		u32 hint, cmd, a14, tail, a28;
++		const char *tag;
++	} steps[] = {
++		{ 0x038, 0x00010c18, 0x00001800, 0x2a, 0, "I2C_DEVICE" },
++		{ 0x058, 0x00010c18, 0x00001800, 0x26, 0, "PWR_EQUATION" },
++		{ 0x418, 0x00010c18, 0x00001800, 0x27, 0, "PWR_DEVICE" },
++		{ 0x178, 0x00010c18, 0x00001800, 0x28, 0, "PWR_CHANNEL" },
++		{ 0x208, 0x00010c18, 0x00001800, 0x29, 0, "PWR_POLICY" },
++		{ 0x030, 0x00010c18, 0x00021800, 0x00, 0, "PMGR_LOAD" },
++	};
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	u32 ctl, seq;
++	int i, ret;
++
++	if (pmu->pmgr_inited || device->chipset != 0x134 || !gp102_pmu_alive_locked(pmu))
++		return 0;
++
++	gp102_pmu_parse_pwr_bios(pmu);
++
++	/* Seed Perf.status before PMGR_LOAD so PWR_POLICY VF lookups never see 0 kHz. */
++	{
++		u32 gpc_khz = gp102_pmu_gpc_cur_khz(&pmu->base);
++		u32 mclk_khz = gp102_pmu_mclk_cur(device);
++		u32 xbar_khz, sys_khz;
++		u8 pidx = (mclk_khz >= 4000000) ? pmu->pstate_idx_p0 :
++			  (mclk_khz >= 600000 ? pmu->pstate_idx_p5 : pmu->pstate_idx_p8);
++
++		gp102_pmu_calc_slave_clks(pmu, gpc_khz, &xbar_khz, &sys_khz);
++		ret = gp102_pmu_perf_status_locked(pmu, pidx, gpc_khz, xbar_khz,
++						   sys_khz, mclk_khz);
++		if (ret) {
++			nvkm_warn(subdev, "PMU PMGR: PERF_STATUS seed failed (%d)\n", ret);
++			return ret;
++		}
++	}
++
++	nvkm_kmap(pmu->super_surface);
++	if (!gp102_pmu_build_pmgr_groups(pmu)) {
++		nvkm_done(pmu->super_surface);
++		nvkm_warn(subdev, "PMU PMGR: VBIOS table parse failed\n");
++		return -EINVAL;
++	}
++	nvkm_done(pmu->super_surface);
++	nvkm_wr32(device, 0x70000, 1);
++	nvkm_rd32(device, 0x70000);
++
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++	for (i = 0; i < ARRAY_SIZE(steps); i++) {
++		ret = gp102_pmu_step(pmu, &seq, &ctl, steps[i].hint,
++				     steps[i].cmd, steps[i].a14,
++				     steps[i].tail, steps[i].a28, 0,
++				     steps[i].tag);
++		if (ret) {
++			nvkm_warn(subdev, "PMU PMGR: step %s failed (%d)\n",
++				  steps[i].tag, ret);
++			return ret;
++		}
++	}
++
++	pmu->pmgr_inited = true;
++	nvkm_info(subdev, "PMU PMGR initialized from VBIOS (ba_cfg=%08x/%08x peak10=%08x/%08x)\n",
++		  nvkm_rd32(device, 0x020154), nvkm_rd32(device, 0x020158),
++		  nvkm_rd32(device, 0x020170), nvkm_rd32(device, 0x020174));
++	return 0;
++}
++
++static bool
++gp102_pmu_parse_pwr_bios(struct gp102_pmu *pmu)
++{
++	struct nvkm_bios *bios = pmu->base.subdev.device->bios;
++	struct bit_entry bit_P;
++	u32 pol_off, eo, lmin, lrat, lmax;
++	u8 hsz, esz, ecnt, tgp_idx, cls;
++
++	if (pmu->pwr_cfg.valid)
++		return true;
++	if (!bios || bit_entry(bios, 'P', &bit_P) || bit_P.length < 0x30)
++		return false;
++
++	pol_off = nvbios_rd32(bios, bit_P.offset + 0x2c);
++	if (!pol_off)
++		return false;
++
++	hsz = nvbios_rd08(bios, pol_off + 1);
++	esz = nvbios_rd08(bios, pol_off + 2);
++	ecnt = min_t(u8, nvbios_rd08(bios, pol_off + 3), 24);
++	tgp_idx = nvbios_rd08(bios, pol_off + 10);
++	if (hsz < 0x21 || esz < 14 || tgp_idx >= ecnt)
++		return false;
++
++	eo = pol_off + hsz + tgp_idx * esz;
++	cls = nvbios_rd08(bios, eo);
++	lmin = nvbios_rd32(bios, eo + 2);
++	lrat = nvbios_rd32(bios, eo + 6);
++	lmax = nvbios_rd32(bios, eo + 10);
++	if ((cls & 0x0f) != 0x01 || !lmin || lmin > lrat || lrat > lmax)
++		return false;
++
++	pmu->pwr_cfg.tgp_idx = tgp_idx;
++	pmu->pwr_cfg.cap_pol_mask = BIT(tgp_idx);
++	pmu->pwr_cfg.min_mw = lmin;
++	pmu->pwr_cfg.rated_mw = lrat;
++	pmu->pwr_cfg.max_mw = lmax;
++	if (pmu->user_cap_mw >= lmin && pmu->user_cap_mw <= lmax)
++		pmu->pwr_cfg.cur_mw = pmu->user_cap_mw;
++	else
++		pmu->pwr_cfg.cur_mw = lrat;
++	/* Also track any DOMGRP policy (WORKLOAD_SINGLE_1X / PROP_LIMIT) sharing
++	 * the board TGP rated limit so power1_cap updates them together.
++	 */
++	{
++		int i;
++
++		for (i = 0; i < ecnt; i++) {
++			u32 ieo = pol_off + hsz + i * esz;
++			u8 icls = nvbios_rd08(bios, ieo);
++			u32 ilrat = nvbios_rd32(bios, ieo + 6);
++
++			if (((icls & 0x0f) == 0x04 || (icls & 0x0f) == 0x05) &&
++			    ilrat == lrat)
++				pmu->pwr_cfg.cap_pol_mask |= BIT(i);
++		}
++	}
++	pmu->pwr_cfg.valid = true;
++	return true;
++}
++
+-- 
+2.47.3
+

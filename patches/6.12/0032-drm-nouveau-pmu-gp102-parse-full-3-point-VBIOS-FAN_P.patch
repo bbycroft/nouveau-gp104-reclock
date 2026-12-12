@@ -1,0 +1,133 @@
+From d09c79e759ba6c9a30d05ed74d499000c987b626 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 13:01:26 +1300
+Subject: [PATCH 32/41] drm/nouveau/pmu/gp102: parse full 3-point VBIOS
+ FAN_POLICY curve and mode
+
+Parse the full 3-point VBIOS FAN_POLICY v1.0 curve (including bUsePwm mode selection and all temperature/RPM/PWM points) instead of relying on hardcoded curve defaults. Preserves bit-identical SuperSurface uploads on the reference 1458:3702 VBIOS.
+---
+ nvkm/subdev/pmu/gp102_therm.c | 73 ++++++++++++++++++++++-------------
+ 1 file changed, 46 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
+index a475e4f..34d9e77 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
+@@ -238,10 +238,10 @@ gp102_pmu_parse_fan_bios(struct gp102_pmu *pmu, u32 *obj_fan_cooler,
+ 		for (pi = 0; pi < pcnt; pi++) {
+ 			u32 e = fp + phdr + pi * pesz;
+ 			u8 type = nvbios_rd08(bios, e + 0);
+-			u8 cooler_idx, min_pwm, max_pwm;
++			u8 cooler_idx, pwm0, pwm1, pwm2, use_pwm;
+ 			u16 sample_ms, gain_min, gain_max, gain_st, filt_pwr;
+-			u16 t_delta, t_hyst, tj0, rpm0, tj2, rpm2;
+-			u32 min_pwm_fxp, max_pwm_fxp;
++			u16 t_delta, t_hyst, tj0, rpm0, tj1, rpm1, tj2, rpm2;
++			u32 pwm0_fxp, pwm1_fxp, pwm2_fxp;
+ 			u32 *rec;
+ 
+ 			if (!type)
+@@ -275,47 +275,64 @@ gp102_pmu_parse_fan_bios(struct gp102_pmu *pmu, u32 *obj_fan_cooler,
+ 			filt_pwr = nvbios_rd16(bios, e + 11);
+ 			t_delta = nvbios_rd16(bios, e + 13);
+ 			t_hyst = nvbios_rd16(bios, e + 15);
+-			min_pwm = nvbios_rd08(bios, e + 18);
+-			max_pwm = nvbios_rd08(bios, e + 19);
+-			tj0 = nvbios_rd16(bios, e + 25);
+-			rpm0 = nvbios_rd16(bios, e + 27);
++			pwm0 = nvbios_rd08(bios, e + 17);
++			pwm1 = nvbios_rd08(bios, e + 18);
++			pwm2 = nvbios_rd08(bios, e + 19);
++			use_pwm = nvbios_rd08(bios, e + 20) & 1;
++			tj0 = nvbios_rd16(bios, e + 21);
++			rpm0 = nvbios_rd16(bios, e + 23);
++			tj1 = nvbios_rd16(bios, e + 25);
++			rpm1 = nvbios_rd16(bios, e + 27);
+ 			tj2 = nvbios_rd16(bios, e + 29);
+ 			rpm2 = nvbios_rd16(bios, e + 31);
+ 
+-			min_pwm_fxp = DIV_ROUND_CLOSEST((u32)min_pwm * 65536U,
+-							100U);
+-			max_pwm_fxp = max_pwm ?
+-				DIV_ROUND_CLOSEST((u32)max_pwm * 65536U, 100U) :
++			pwm0_fxp = DIV_ROUND_CLOSEST((u32)pwm0 * 65536U, 100U);
++			pwm1_fxp = DIV_ROUND_CLOSEST((u32)pwm1 * 65536U, 100U);
++			pwm2_fxp = pwm2 ?
++				DIV_ROUND_CLOSEST((u32)pwm2 * 65536U, 100U) :
+ 				0x10000;
+ 
+ 			rec = &obj_fan_policy[4 + pi * 28];
+ 			rec[0] = type;
+ 			rec[1] = 0x0000ff00 | ((u32)cooler_idx << 16);
+ 			rec[2] = sample_ms ?: 200;
+-			rec[3] = 0;
++			rec[3] = (u32)use_pwm << 8;
+ 			rec[4] = gain_min;
+ 			rec[5] = gain_max;
+ 			rec[6] = gain_st;
+ 			rec[7] = filt_pwr;
+ 			rec[8] = (u32)t_hyst << 3;
+ 			rec[9] = (u32)t_delta << 3;
+-			rec[10] = (u32)tj0 << 3;
+-			rec[11] = min_pwm_fxp;
+-			rec[12] = rpm0;
+-			rec[13] = (min_pwm_fxp & 0xffff) << 8;
+-			rec[14] = (u32)rpm0 << 8;
+-			if (tj2 > tj0) {
+-				u32 dtj = tj2 - tj0;
+-
+-				if (max_pwm_fxp > min_pwm_fxp) {
++			rec[10] = (u32)tj1 << 3;
++			rec[11] = pwm1_fxp;
++			rec[12] = rpm1;
++			if (tj1 > tj0) {
++				u32 dtj = tj1 - tj0;
++
++				if (pwm1_fxp > pwm0_fxp) {
++					u32 pwm_slope = DIV_ROUND_CLOSEST_ULL(
++						(u64)(pwm1_fxp - pwm0_fxp) *
++						32ULL, dtj);
++					rec[13] = (pwm_slope & 0xffff) << 8;
++				}
++				if (rpm1 > rpm0) {
++					rec[14] = DIV_ROUND_CLOSEST_ULL(
++						(u64)(rpm1 - rpm0) * 8192ULL,
++						dtj);
++				}
++			}
++			if (tj2 > tj1) {
++				u32 dtj = tj2 - tj1;
++
++				if (pwm2_fxp > pwm1_fxp) {
+ 					u32 pwm_slope = DIV_ROUND_CLOSEST_ULL(
+-						(u64)(max_pwm_fxp - min_pwm_fxp) *
++						(u64)(pwm2_fxp - pwm1_fxp) *
+ 						32ULL, dtj);
+ 					rec[15] = (pwm_slope & 0xffff) << 8;
+ 				}
+-				if (rpm2 > rpm0) {
++				if (rpm2 > rpm1) {
+ 					rec[16] = DIV_ROUND_CLOSEST_ULL(
+-						(u64)(rpm2 - rpm0) * 8192ULL,
++						(u64)(rpm2 - rpm1) * 8192ULL,
+ 						dtj);
+ 				}
+ 			}
+@@ -326,9 +343,11 @@ gp102_pmu_parse_fan_bios(struct gp102_pmu *pmu, u32 *obj_fan_cooler,
+ 			covered_coolers |= BIT(cooler_idx);
+ 
+ 			nvkm_debug(subdev,
+-				   "VBIOS FAN_POLICY[%u]: type=%u cooler=%u sample=%ums tj=%u..%uC pwm=%u..%u%% rpm=%u..%u\n",
+-				   pi, type, cooler_idx, rec[2], tj0 >> 5,
+-				   tj2 >> 5, min_pwm, max_pwm, rpm0, rpm2);
++				   "VBIOS FAN_POLICY[%u]: type=%u cooler=%u sample=%ums mode=%s tj=%u/%u/%uC pwm=%u/%u/%u%% rpm=%u/%u/%u\n",
++				   pi, type, cooler_idx, rec[2],
++				   use_pwm ? "pwm" : "rpm", tj0 >> 5, tj1 >> 5,
++				   tj2 >> 5, pwm0, pwm1, pwm2, rpm0, rpm1,
++				   rpm2);
+ 		}
+ 
+ 		if (!policy_mask) {
+-- 
+2.47.3
+

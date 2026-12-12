@@ -1,0 +1,436 @@
+From dbfad3027a041f674875a1a475222671e6f06691 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:59 +1300
+Subject: [PATCH 22/41] drm/nouveau/pmu/gp102: query evaluated CLK_VF_POINT
+ boost curve for dynamic NVVDD
+
+Query per-die evaluated CLK_VF_POINT voltage-frequency curves from the
+PMU via BOARDOBJGRP_GET_STATUS (Unit 0x0d, class 0x05, cmd 0x01 at
+SuperSurface offset 0x0b8c50, 0x110-byte E255 header + 0xa0-byte stride)
+after PERF_LOAD / CLK_LOAD_NAFLL.
+
+Stage GPC and MCLK VF points in local buffers before publishing under
+pmu->lock, unlock the evaluated VFE boost ceiling up to the VBIOS
+reliability voltage limit (gp102_pmu_eff_max_uv()), compute the 675 mV
+P0 knee frequency, and expose gp102_pmu_max_gpc_khz() while falling back
+to safe fixed voltages if VFE readback is unavailable.
+---
+ include/nvkm/subdev/pmu.h   |   1 +
+ nvkm/subdev/pmu/gp102.c     |   9 ++
+ nvkm/subdev/pmu/gp102.h     |  17 ++-
+ nvkm/subdev/pmu/gp102_clk.c | 254 +++++++++++++++++++++++++++++++++++-
+ 4 files changed, 278 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index 1bb3bb6..252f202 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -63,6 +63,7 @@ int gp102_pmu_i2c_rd16(struct nvkm_pmu *pmu, u8 port, u8 addr7, u8 reg,
+ u32 gp102_pmu_mclk_target_uv(struct nvkm_pmu *pmu, u32 khz);
+ u32 gp102_pmu_vf_target_uv(struct nvkm_pmu *pmu, u32 gpc_khz, u32 mclk_khz);
+ u32 gp102_pmu_mclk_min_uv(struct nvkm_pmu *pmu);
++u32 gp102_pmu_max_gpc_khz(struct nvkm_pmu *pmu);
+ int gp102_pmu_gpc_set(struct nvkm_pmu *pmu, u32 khz);
+ int gp102_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gp10b_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index 3faa147..f258027 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -1190,6 +1190,9 @@ gp102_pmu_boot_late(struct nvkm_pmu *base)
+ 	mutex_lock(&pmu->lock);
+ 	pmu->ls_seq = 0;
+ 	pmu->volt_inited = false;
++	pmu->vf_valid = false;
++	pmu->vf_gpc_cnt = 0;
++	pmu->vf_mclk_cnt = 0;
+ 	{
+ 		u32 pkt[16] = {};
+ 		u32 s = gp102_pmu_cur_seq(pmu);
+@@ -1328,6 +1331,9 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 			gp102_pmu_step(pmu, &seq, &ctl, 0x30, 0x00010c13, 0x00021300,
+ 				       0x00, 0, 0, "PERF_UNLOAD");
+ 			pmu->clk_inited = false;
++			pmu->vf_valid = false;
++			pmu->vf_gpc_cnt = 0;
++			pmu->vf_mclk_cnt = 0;
+ 			pmu->vf_mclk_expected = 0;
+ 		}
+ 		if (pmu->fan_inited) {
+@@ -1376,6 +1382,9 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 	gm200_flcn_disable(falcon);
+ 	pmu->volt_inited = false;
+ 	pmu->clk_inited = false;
++	pmu->vf_valid = false;
++	pmu->vf_gpc_cnt = 0;
++	pmu->vf_mclk_cnt = 0;
+ 	pmu->vf_mclk_expected = 0;
+ 	pmu->ls_seq = 0;
+ 	pmu->volt_cfg.valid = false;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index bed24e8..0df1df7 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -127,8 +127,14 @@ struct gp102_volt_cfg {
+ #define GP102_MAX_FAN_POLICIES		8
+ #define GP102_FAN_COOLER_WORDS		(4 + GP102_MAX_FAN_COOLERS * 20)
+ #define GP102_FAN_POLICY_WORDS		(4 + GP102_MAX_FAN_POLICIES * 28)
++#define GP102_MAX_GPC_VF_POINTS		80
+ #define GP102_MAX_MCLK_VF_POINTS	16
+ 
++struct gp102_vf_point {
++	u32 freq_khz;
++	u32 volt_uv;
++};
++
+ struct gp102_pwr_cfg {
+ 	bool valid;
+ 	u8 tgp_idx;
+@@ -152,9 +158,12 @@ struct gp102_pmu {
+ 	bool pmgr_inited;
+ 	bool fan_inited;
+ 	bool stopping;
++	bool vf_valid;
+ 	u8 vf_cnt;
+ 	u8 vf_mclk_first;
+ 	u8 vf_mclk_expected;
++	u8 vf_mclk_cnt;
++	u8 vf_gpc_cnt;
+ 	u8 pstate_idx_p8;
+ 	u8 pstate_idx_p5;
+ 	u8 pstate_idx_p0;
+@@ -169,7 +178,13 @@ struct gp102_pmu {
+ 		u8 sys_ratio_pct;
+ 	} gpc_progs[GP102_MAX_GPC_PROGS];
+ 	u8 gpc_prog_cnt;
++	struct gp102_vf_point vf_gpc[GP102_MAX_GPC_VF_POINTS];
++	struct gp102_vf_point vf_mclk[GP102_MAX_MCLK_VF_POINTS];
+ 	u32 vf_max_ndiv;
++	u32 vf_p0_knee_ndiv;
++	u32 vf_max_gpc_khz;
++	u32 vf_p0_knee_gpc_khz;
++	ktime_t vf_last_query;
+ 	spinlock_t fan_lock;
+ 	struct work_struct fan_work;
+ 	struct work_struct msg_work;
+@@ -210,7 +225,7 @@ int gp102_pmu_volt_set_uv(struct gp102_pmu *pmu, u32 uv);
+ u32 gp102_pmu_eff_max_uv(const struct gp102_pmu *pmu);
+ u32 gp102_pmu_mclk_cur(struct nvkm_device *device);
+ 
+-/* VFE, CLK/NAFLL, and PERF control (gp102_clk.c) */
++/* VFE, CLK/NAFLL, and VF curve control (gp102_clk.c) */
+ int gp102_pmu_vfe_clk_init_locked(struct gp102_pmu *pmu);
+ int gp102_pmu_perf_status_locked(struct gp102_pmu *pmu, u8 pstate_idx,
+ 				 u32 gpc_khz, u32 mclk_khz, u32 xbar_khz,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+index 0ef624d..6be92dd 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+@@ -16,6 +16,29 @@ gp102_pmu_mclk_fallback_uv(u32 khz)
+ 	return 625000;
+ }
+ 
++static u32
++gp102_pmu_vf_lookup(const struct gp102_vf_point *pts, u8 cnt, u32 khz)
++{
++	u32 best = 0;
++	u32 max_freq = 0, max_uv = 0;
++	int i;
++
++	for (i = 0; i < cnt; i++) {
++		if (!pts[i].freq_khz || !pts[i].volt_uv)
++			continue;
++		if (pts[i].freq_khz >= khz) {
++			if (!best || pts[i].volt_uv < best)
++				best = pts[i].volt_uv;
++		}
++		if (pts[i].freq_khz >= max_freq) {
++			max_freq = pts[i].freq_khz;
++			max_uv = pts[i].volt_uv;
++		}
++	}
++
++	return best ?: max_uv;
++}
++
+ static u32
+ gp102_pmu_vf_round_clamp(struct gp102_pmu *pmu, u32 uv)
+ {
+@@ -32,24 +55,69 @@ gp102_pmu_vf_round_clamp(struct gp102_pmu *pmu, u32 uv)
+ 	return clamp_t(u32, uv, min_uv, max_uv);
+ }
+ 
++static void
++gp102_pmu_vf_ensure(struct gp102_pmu *pmu)
++{
++	if (READ_ONCE(pmu->clk_inited))
++		return;
++
++	mutex_lock(&pmu->lock);
++	if (!pmu->clk_inited && pmu->base.subdev.device->chipset == 0x134 &&
++	    gp102_pmu_alive_locked(pmu))
++		gp102_pmu_vfe_clk_init_locked(pmu);
++	mutex_unlock(&pmu->lock);
++}
++
+ u32
+ gp102_pmu_mclk_target_uv(struct nvkm_pmu *base, u32 khz)
+ {
+ 	struct gp102_pmu *pmu;
++	u32 uv = 0;
+ 
+ 	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
+ 		return gp102_pmu_mclk_fallback_uv(khz);
+ 
+ 	pmu = gp102_pmu(base);
+-	return gp102_pmu_vf_round_clamp(pmu, gp102_pmu_mclk_fallback_uv(khz));
++	gp102_pmu_vf_ensure(pmu);
++
++	mutex_lock(&pmu->lock);
++	if (pmu->vf_valid)
++		uv = gp102_pmu_vf_lookup(pmu->vf_mclk, pmu->vf_mclk_cnt, khz);
++	if (!uv)
++		uv = gp102_pmu_mclk_fallback_uv(khz);
++	uv = gp102_pmu_vf_round_clamp(pmu, uv);
++	mutex_unlock(&pmu->lock);
++	return uv;
+ }
+ 
+ u32
+ gp102_pmu_vf_target_uv(struct nvkm_pmu *base, u32 gpc_khz, u32 mclk_khz)
+ {
+-	return gp102_pmu_mclk_target_uv(base, mclk_khz);
++	struct gp102_pmu *pmu;
++	u32 gpc_uv = 0, mclk_uv = 0, uv;
++
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return gp102_pmu_mclk_fallback_uv(mclk_khz);
++
++	pmu = gp102_pmu(base);
++	gp102_pmu_vf_ensure(pmu);
++
++	mutex_lock(&pmu->lock);
++	if (pmu->vf_valid) {
++		gpc_uv = gp102_pmu_vf_lookup(pmu->vf_gpc, pmu->vf_gpc_cnt, gpc_khz);
++		mclk_uv = gp102_pmu_vf_lookup(pmu->vf_mclk, pmu->vf_mclk_cnt, mclk_khz);
++		uv = max(gpc_uv, mclk_uv);
++	} else {
++		uv = gp102_pmu_mclk_fallback_uv(mclk_khz);
++	}
++	if (!uv)
++		uv = gp102_pmu_mclk_fallback_uv(mclk_khz);
++	uv = gp102_pmu_vf_round_clamp(pmu, uv);
++	mutex_unlock(&pmu->lock);
++	return uv;
+ }
+ 
++
+ u32
+ gp102_pmu_mclk_min_uv(struct nvkm_pmu *base)
+ {
+@@ -58,6 +126,23 @@ gp102_pmu_mclk_min_uv(struct nvkm_pmu *base)
+ 	return gp102_pmu_mclk_target_uv(base, gp102_pmu_mclk_cur(base->subdev.device));
+ }
+ 
++u32
++gp102_pmu_max_gpc_khz(struct nvkm_pmu *base)
++{
++	struct gp102_pmu *pmu;
++	u32 max_gpc;
++
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return GP102_DVFS_P0_MAX_KHZ;
++
++	pmu = gp102_pmu(base);
++	if (!READ_ONCE(pmu->fan_inited))
++		return GP102_DVFS_P0_MAX_KHZ;
++	gp102_pmu_vf_ensure(pmu);
++	max_gpc = READ_ONCE(pmu->vf_max_gpc_khz);
++	return max_gpc ?: GP102_DVFS_P0_MAX_KHZ;
++}
++
+ /* Pascal AVFS NAFLL domains: up to 6 GPCs (filtered by active fuse mask) + SYS + XBAR */
+ 
+ static bool
+@@ -751,6 +836,170 @@ gp102_pmu_build_clk_groups(struct gp102_pmu *pmu)
+ 
+ static bool gp102_pmu_build_perf_groups(struct gp102_pmu *pmu);
+ 
++/* Caller holds pmu->lock. Queries evaluated CLK_VF_POINT table from PMU via
++ * BOARDOBJGRP_GET_STATUS (Unit 0x0d, class 0x05, cmd 0x01) at SS 0x0b8c50.
++ */
++static int
++gp102_pmu_vf_query_locked(struct gp102_pmu *pmu)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_memory *ring = pmu->super_surface;
++	struct gp102_vf_point gpc_pts[GP102_MAX_GPC_VF_POINTS] = {};
++	struct gp102_vf_point mclk_pts[GP102_MAX_MCLK_VF_POINTS] = {};
++	u32 ctl, seq;
++	u8 vf_cnt = min_t(u8, pmu->vf_cnt, 96);
++	u8 mclk_exp = min_t(u8, pmu->vf_mclk_expected, GP102_MAX_MCLK_VF_POINTS);
++	u8 gpc_cnt = 0, mclk_cnt = 0;
++	u32 gpc_valid_max_khz = max_t(u32, pmu->gpc_prog_max_khz, 2500000);
++	int i, ret;
++
++	if (vf_cnt <= 80 || !mclk_exp)
++		return -EINVAL;
++
++	nvkm_kmap(ring);
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS,
++			   0x110 + vf_cnt * 0xa0);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS + 0x00, 0x0005ff05);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS + 0x04, vf_cnt);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS + 0x08, 0xffffffff);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS + 0x0c, 0xffffffff);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS + 0x10,
++		  (1U << (vf_cnt - 64)) - 1);
++	nvkm_done(ring);
++	nvkm_wr32(device, 0x70000, 1);
++	nvkm_rd32(device, 0x70000);
++
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x138, 0x00010c0d, 0x00000d00,
++			     0x0105, 0x00, 0, "CLK_VF_POINT_STATUS");
++	if (ret) {
++		pmu->vf_last_query = ktime_get();
++		nvkm_warn(subdev, "PMU CLK_VF_POINT GET_STATUS failed (%d)\n", ret);
++		return ret;
++	}
++
++	/* Pascal R580 domain 0 is GPC2CLK (2x MHz -> 1x kHz = fmhz * 500). */
++	nvkm_kmap(ring);
++	for (i = 0; i < GP102_MAX_GPC_VF_POINTS; i++) {
++		u32 off = GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS + 0x110 + i * 0xa0;
++		u32 fmhz = nvkm_ro32(ring, off + 0x0c) & 0xffff;
++		u32 uv = nvkm_ro32(ring, off + 0x10);
++		u32 fkhz = fmhz * 500;
++
++		if (!fmhz || uv < 450000 || uv > 1300000 ||
++		    fkhz < 100000 || fkhz > gpc_valid_max_khz)
++			continue;
++		gpc_pts[gpc_cnt].freq_khz = fkhz;
++		gpc_pts[gpc_cnt].volt_uv = uv;
++		gpc_cnt++;
++	}
++
++	for (i = 0; i < mclk_exp && pmu->vf_mclk_first + i < vf_cnt; i++) {
++		u32 vp = pmu->vf_mclk_first + i;
++		u32 off = GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS + 0x110 + vp * 0xa0;
++		u32 fmhz = nvkm_ro32(ring, off + 0x0c) & 0xffff;
++		u32 uv = nvkm_ro32(ring, off + 0x10);
++
++		if (!fmhz || uv < 450000 || uv > 1300000)
++			continue;
++		mclk_pts[mclk_cnt].freq_khz = fmhz * 1000;
++		mclk_pts[mclk_cnt].volt_uv = uv;
++		mclk_cnt++;
++	}
++	if (!gpc_cnt || !mclk_cnt) {
++		u32 o0 = GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS + 0x110;
++		u32 om = o0 + pmu->vf_mclk_first * 0xa0;
++
++		nvkm_warn(subdev, "PMU VF dump[0]: %08x %08x %08x %08x %08x %08x\n",
++			  nvkm_ro32(ring, o0 + 0x00), nvkm_ro32(ring, o0 + 0x04),
++			  nvkm_ro32(ring, o0 + 0x08), nvkm_ro32(ring, o0 + 0x0c),
++			  nvkm_ro32(ring, o0 + 0x10), nvkm_ro32(ring, o0 + 0x14));
++		nvkm_warn(subdev, "PMU VF dump[%u]: %08x %08x %08x %08x %08x %08x\n",
++			  pmu->vf_mclk_first,
++			  nvkm_ro32(ring, om + 0x00), nvkm_ro32(ring, om + 0x04),
++			  nvkm_ro32(ring, om + 0x08), nvkm_ro32(ring, om + 0x0c),
++			  nvkm_ro32(ring, om + 0x10), nvkm_ro32(ring, om + 0x14));
++		nvkm_done(ring);
++		pmu->vf_last_query = ktime_get();
++		return -EIO;
++	}
++	nvkm_done(ring);
++
++	memcpy(pmu->vf_gpc, gpc_pts, gpc_cnt * sizeof(*gpc_pts));
++	memcpy(pmu->vf_mclk, mclk_pts, mclk_cnt * sizeof(*mclk_pts));
++	pmu->vf_gpc_cnt = gpc_cnt;
++	pmu->vf_mclk_cnt = mclk_cnt;
++	pmu->vf_valid = true;
++	pmu->vf_last_query = ktime_get();
++
++	if (pmu->vf_valid) {
++		u32 rel_uv = gp102_pmu_eff_max_uv(pmu);
++		u32 p0_mclk_uv = gp102_pmu_vf_round_clamp(pmu,
++					gp102_pmu_vf_lookup(pmu->vf_mclk, mclk_cnt, 5005000) ?:
++					675000);
++		u32 max_gpc = 0, knee_gpc = 0;
++		u32 prev_max = pmu->vf_max_gpc_khz;
++		u32 prog_max_ndiv = pmu->gpc_prog_max_khz ?
++			clamp_t(u32, (pmu->gpc_prog_max_khz * 32) / 405000,
++				GP102_DVFS_SAFE_MIN_NDIV, GP102_DVFS_HW_MAX_NDIV) :
++			GP102_DVFS_MAX_NDIV;
++		u32 max_ndiv, knee_ndiv;
++
++		for (i = 0; i < gpc_cnt; i++) {
++			if (pmu->vf_gpc[i].volt_uv <= rel_uv &&
++			    pmu->vf_gpc[i].freq_khz > max_gpc)
++				max_gpc = pmu->vf_gpc[i].freq_khz;
++			if (pmu->vf_gpc[i].volt_uv <= p0_mclk_uv &&
++			    pmu->vf_gpc[i].freq_khz > knee_gpc)
++				knee_gpc = pmu->vf_gpc[i].freq_khz;
++		}
++		if (max_gpc) {
++			max_ndiv = clamp_t(u32, (max_gpc * 32) / 405000,
++					   GP102_DVFS_SAFE_MIN_NDIV, prog_max_ndiv);
++		} else {
++			nvkm_warn(subdev,
++				  "PMU VFE VF curve has no GPC point <= %u uV; capping boost to safe floor\n",
++				  rel_uv);
++			max_ndiv = GP102_DVFS_SAFE_MIN_NDIV;
++		}
++		knee_ndiv = knee_gpc ?
++			clamp_t(u32, (knee_gpc * 32) / 405000,
++				GP102_DVFS_SAFE_MIN_NDIV, min_t(u32, 110, max_ndiv)) :
++			GP102_DVFS_SAFE_MIN_NDIV;
++		WRITE_ONCE(pmu->vf_max_ndiv, max_ndiv);
++		WRITE_ONCE(pmu->vf_p0_knee_ndiv, knee_ndiv);
++		WRITE_ONCE(pmu->vf_max_gpc_khz, (max_ndiv * 405000) / 32);
++		WRITE_ONCE(pmu->vf_p0_knee_gpc_khz, (knee_ndiv * 405000) / 32);
++
++		if (!prev_max) {
++			nvkm_info(subdev,
++				  "PMU VFE VF curve: %u GPC pts (%u..%u MHz @ %u..%u mV, 2x), boost=%u MHz (ndiv=%u <=%u mV), p0_knee=%u MHz (<=%u mV), %u MCLK pts\n",
++				  gpc_cnt,
++				  pmu->vf_gpc[0].freq_khz / 1000,
++				  pmu->vf_gpc[gpc_cnt - 1].freq_khz / 1000,
++				  pmu->vf_gpc[0].volt_uv / 1000,
++				  pmu->vf_gpc[gpc_cnt - 1].volt_uv / 1000,
++				  pmu->vf_max_gpc_khz / 1000, max_ndiv, rel_uv / 1000,
++				  pmu->vf_p0_knee_gpc_khz / 1000, p0_mclk_uv / 1000,
++				  mclk_cnt);
++			for (i = 0; i < mclk_cnt; i++)
++				nvkm_info(subdev, "  MCLK VF[%d]: %u MHz -> %u uV\n",
++					  i, pmu->vf_mclk[i].freq_khz / 1000,
++					  pmu->vf_mclk[i].volt_uv);
++		} else if (pmu->vf_max_gpc_khz != prev_max) {
++			nvkm_debug(subdev,
++				   "PMU VFE thermal refresh: boost %u -> %u kHz (p0_knee=%u kHz)\n",
++				   prev_max, pmu->vf_max_gpc_khz, pmu->vf_p0_knee_gpc_khz);
++		}
++	} else {
++		nvkm_warn(subdev, "PMU VFE VF curve empty (gpc=%u mclk=%u); using fallback voltages\n",
++			  gpc_cnt, mclk_cnt);
++	}
++
++	return 0;
++}
++
+ /* Caller holds pmu->lock. Initializes VFE + CLK + ADC + NAFLL LUTs on the PMU. */
+ int
+ gp102_pmu_vfe_clk_init_locked(struct gp102_pmu *pmu)
+@@ -811,6 +1060,7 @@ gp102_pmu_vfe_clk_init_locked(struct gp102_pmu *pmu)
+ 	}
+ 
+ 	pmu->clk_inited = true;
++	gp102_pmu_vf_query_locked(pmu);
+ 	nvkm_info(subdev, "PMU VFE/CLK/NAFLL initialized from VBIOS (adc0=%08x lut_cfg=%08x)\n",
+ 		  nvkm_rd32(device, 0x1e0290), nvkm_rd32(device, 0x1e0254));
+ 	gp102_pmu_pmgr_init_locked(pmu);
+-- 
+2.47.3
+

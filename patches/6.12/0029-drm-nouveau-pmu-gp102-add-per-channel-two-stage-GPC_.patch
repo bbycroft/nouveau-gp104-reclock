@@ -1,0 +1,918 @@
+From 0ec6f0e8885c8f88cbf81111e278d7343d725530 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:59 +1300
+Subject: [PATCH 29/41] drm/nouveau/pmu/gp102: add per-channel two-stage
+ GPC_FIRST 4ms fast-attack
+
+Eliminate first-frame cold-wake stutter on interactive 3D/drag bursts
+without allowing periodic desktop compositor repaints to bounce GDDR5X
+MCLK out of P8:
+- Track open and pending userspace GFX channels, per-channel burst
+  duration EMA, and isolated cheap-repaint strikes (with a >=10 s
+  parked-context wake override) in nouveau_fence.c / nouveau_abi16.c.
+- Arm a zero-MMIO 4 ms hrtimer (gp102_pmu_dvfs_attack_cb()) on idle->busy
+  GFX submissions alongside a non-resetting raw PMU_IDLE snapshot
+  (gp102_pmu_idle_snapshot_raw()) that also guards the 33 ms active poll
+  against mid-tick window dilution.
+- Route new/parked/heavy channels straight to P0 (DIRECT_P0), while
+  routing periodic desktop channels through a two-stage GPC_FIRST probe
+  capped at the current MCLK rung's idle voltage (preserving cooldown
+  ticks) followed by a 16 ms Stage-2 CONFIRM_P0 escape if the same burst
+  remains saturated.
+- Bound unconfirmed speculative P0 promotions to a strict 500 ms
+  deadline with a 15 s Stage-2 CONFIRM_P0 backoff on expiry, while
+  applying longer P0/P5 holddowns (3.0 s / 1.5 s) when a GFX context is
+  open and confirmed active.
+---
+ include/nvkm/subdev/pmu.h    |  12 ++
+ nouveau_abi16.c              |   6 +
+ nouveau_fence.c              |  87 +++++++-
+ nouveau_fence.h              |   8 +
+ nvkm/subdev/pmu/gp102.c      |   4 +
+ nvkm/subdev/pmu/gp102.h      |  94 ++++++---
+ nvkm/subdev/pmu/gp102_dvfs.c | 386 ++++++++++++++++++++++++++++++++++-
+ 7 files changed, 555 insertions(+), 42 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index 60d6d67..726b961 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -106,6 +106,18 @@ int gp102_pmu_activity_get(struct nvkm_pmu *pmu, struct gp102_pmu_activity *act)
+ int gp102_pmu_gpu_busy_percent(struct nvkm_pmu *pmu, u32 *pct);
+ int gp102_pmu_clk_status_get(struct nvkm_pmu *pmu, struct gp102_pmu_clk_status *st);
+ void gp102_pmu_dvfs_kick(struct nvkm_pmu *pmu);
++void gp102_pmu_dvfs_ctx_add(struct nvkm_pmu *pmu);
++void gp102_pmu_dvfs_ctx_del(struct nvkm_pmu *pmu);
++enum gp102_dvfs_attack_mode {
++	GP102_DVFS_ATTACK_NONE = 0,
++	GP102_DVFS_ATTACK_GPC_FIRST = 1,
++	GP102_DVFS_ATTACK_DIRECT_P0 = 2,
++	GP102_DVFS_ATTACK_CONFIRM_P0 = 3, /* internal Stage-2 escape to P0 */
++};
++
++int gp102_pmu_dvfs_busy_inc(struct nvkm_pmu *pmu);
++void gp102_pmu_dvfs_busy_begin(struct nvkm_pmu *pmu, u8 attack_mode, bool idle_edge);
++void gp102_pmu_dvfs_busy_end(struct nvkm_pmu *pmu);
+ int gp102_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gp10b_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index 7a449f5..e090548 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -29,6 +29,8 @@
+ #include <nvif/cl0002.h>
+ #include <nvif/unpack.h>
+ 
++#include <subdev/pmu.h>
++
+ #include "nouveau_drv.h"
+ #include "nouveau_dma.h"
+ #include "nouveau_exec.h"
+@@ -426,6 +428,10 @@ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
+ 			fctx->engine = NOUVEAU_FDINFO_ENGINE_GFX;
+ 			break;
+ 		}
++		if (fctx->engine != NOUVEAU_FDINFO_ENGINE_GFX && fctx->dvfs_ctx_counted) {
++			fctx->dvfs_ctx_counted = false;
++			gp102_pmu_dvfs_ctx_del(fctx->dvfs_pmu);
++		}
+ 	}
+ 
+ 	/* If we're not using the VM_BIND uAPI, we don't need a scheduler.
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.c b/drivers/gpu/drm/nouveau/nouveau_fence.c
+index 547b023..3eca26d 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.c
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.c
+@@ -60,8 +60,11 @@ nouveau_fence_acct_locked(struct nouveau_fence_chan *fctx)
+ 		ktime_t now = ktime_get();
+ 		s64 dt = ktime_to_ns(ktime_sub(now, fctx->active_since));
+ 
+-		if (dt > 0)
++		if (dt > 0) {
+ 			atomic64_add(dt, &fctx->cli->engine_ns[fctx->engine]);
++			if (fctx->dvfs_busy)
++				fctx->dvfs_burst_ns += (u64)dt;
++		}
+ 
+ 		if (list_empty(&fctx->pending)) {
+ 			fctx->active_since = 0;
+@@ -70,6 +73,37 @@ nouveau_fence_acct_locked(struct nouveau_fence_chan *fctx)
+ 				if (!--fctx->notify_ref)
+ 					drop = 1;
+ 			}
++			if (fctx->dvfs_busy) {
++				u32 burst_us = (u32)min_t(u64, div_u64(fctx->dvfs_burst_ns, 1000), 100000U);
++				s64 gap_ms = fctx->dvfs_last_burst_end ?
++					     ktime_ms_delta(ktime_sub_ns(now, fctx->dvfs_burst_ns),
++							    fctx->dvfs_last_burst_end) : -1;
++
++				if (fctx->dvfs_burst_samples == 0)
++					fctx->dvfs_ema_burst_us = burst_us;
++				else
++					fctx->dvfs_ema_burst_us = (fctx->dvfs_ema_burst_us * 3 + burst_us) / 4;
++				if (fctx->dvfs_burst_samples < 255)
++					fctx->dvfs_burst_samples++;
++
++				/* Track per-channel cheap isolated repaints vs sustained/heavy work.
++				 * A channel that has been quiet >= 10 s ages out its cheap-repaint
++				 * history on emit; back-to-back heavy frames or genuinely long bursts
++				 * (>= 25 ms) reset strikes immediately, while isolated periodic
++				 * repaints (even ~15 ms at P8 405 MHz MCLK) accumulate strikes.
++				 */
++				if (burst_us >= 25000 || (gap_ms >= 0 && gap_ms < 100 && burst_us >= 6000)) {
++					fctx->dvfs_cheap_strikes = 0;
++				} else if (gap_ms >= 150 && burst_us < 25000) {
++					if (fctx->dvfs_cheap_strikes < 4)
++						fctx->dvfs_cheap_strikes++;
++				}
++
++				fctx->dvfs_last_burst_end = now;
++				fctx->dvfs_burst_ns = 0;
++				fctx->dvfs_busy = false;
++				gp102_pmu_dvfs_busy_end(fctx->dvfs_pmu);
++			}
+ 		} else {
+ 			fctx->active_since = now;
+ 		}
+@@ -125,6 +159,10 @@ nouveau_fence_context_kill(struct nouveau_fence_chan *fctx, int error)
+ 		if (nouveau_fence_signal(fence))
+ 			nvif_event_block(&fctx->event);
+ 	}
++	if (fctx->dvfs_busy) {
++		fctx->dvfs_busy = false;
++		gp102_pmu_dvfs_busy_end(fctx->dvfs_pmu);
++	}
+ 	fctx->killed = 1;
+ 	spin_unlock_irqrestore(&fctx->lock, flags);
+ }
+@@ -134,6 +172,11 @@ nouveau_fence_context_del(struct nouveau_fence_chan *fctx)
+ {
+ 	disable_work_sync(&fctx->uevent_work);
+ 	nouveau_fence_context_kill(fctx, 0);
++	if (fctx->dvfs_ctx_counted) {
++		fctx->dvfs_ctx_counted = false;
++		gp102_pmu_dvfs_ctx_del(fctx->dvfs_pmu);
++	}
++	fctx->dvfs_pmu = NULL;
+ 	fctx->cli = NULL;
+ 	nvif_event_dtor(&fctx->event);
+ 	fctx->dead = 1;
+@@ -234,6 +277,9 @@ nouveau_fence_context_new(struct nouveau_channel *chan, struct nouveau_fence_cha
+ 		strscpy(fctx->name, cli->name);
+ 		fctx->cli = cli;
+ 		fctx->engine = NOUVEAU_FDINFO_ENGINE_GFX;
++		fctx->dvfs_pmu = nvxx_device(drm)->pmu;
++		fctx->dvfs_ctx_counted = true;
++		gp102_pmu_dvfs_ctx_add(fctx->dvfs_pmu);
+ 	}
+ 
+ 	kref_init(&fctx->fence_ref);
+@@ -300,8 +346,45 @@ nouveau_fence_emit(struct nouveau_fence *fence)
+ 		if (fctx->cli && nouveau_fence_update(chan, fctx))
+ 			nvif_event_block(&fctx->event);
+ 
++		bool busy_edge = false, idle_edge = false;
++		u8 attack_mode = GP102_DVFS_ATTACK_NONE;
++
++		if (fctx->dvfs_pmu && fctx->engine == NOUVEAU_FDINFO_ENGINE_GFX &&
++		    !list_empty(&fctx->pending) && !fctx->dvfs_busy) {
++			ktime_t now = ktime_get();
++			bool parked_wake = fctx->dvfs_last_burst_end &&
++					   ktime_ms_delta(now, fctx->dvfs_last_burst_end) >= 10000;
++
++			/* Age out cheap-repaint history after a >= 10 s quiet spell so
++			 * a parked context (e.g. WebGL) explicitly earns a direct P0
++			 * probe on its next substantial burst regardless of prior EMA.
++			 */
++			if (parked_wake)
++				fctx->dvfs_cheap_strikes = 0;
++
++			fctx->dvfs_busy = true;
++			fctx->dvfs_burst_ns = 0;
++			busy_edge = true;
++			idle_edge = gp102_pmu_dvfs_busy_inc(fctx->dvfs_pmu) == 0;
++			if (parked_wake) {
++				attack_mode = GP102_DVFS_ATTACK_DIRECT_P0;
++			} else if (fctx->dvfs_cheap_strikes >= 2) {
++				if (fctx->dvfs_burst_samples < 4 ||
++				    fctx->dvfs_ema_burst_us >= 3000)
++					attack_mode = GP102_DVFS_ATTACK_GPC_FIRST;
++			} else if (fctx->dvfs_burst_samples < 4 ||
++				   fctx->dvfs_ema_burst_us >= 8000) {
++				attack_mode = GP102_DVFS_ATTACK_DIRECT_P0;
++			} else if (fctx->dvfs_ema_burst_us >= 3000) {
++				attack_mode = GP102_DVFS_ATTACK_GPC_FIRST;
++			}
++		}
++
+ 		spin_unlock_irq(&fctx->lock);
+-		gp102_pmu_dvfs_kick(nvxx_device(chan->cli->drm)->pmu);
++		if (busy_edge)
++			gp102_pmu_dvfs_busy_begin(fctx->dvfs_pmu, attack_mode, idle_edge);
++		else
++			gp102_pmu_dvfs_kick(nvxx_device(chan->cli->drm)->pmu);
+ 	}
+ 
+ 	return ret;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.h b/drivers/gpu/drm/nouveau/nouveau_fence.h
+index 534d209..2a969ae 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.h
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.h
+@@ -50,9 +50,17 @@ struct nouveau_fence_chan {
+ 	int notify_ref, dead, killed;
+ 
+ 	struct nouveau_cli *cli;
++	struct nvkm_pmu *dvfs_pmu;
+ 	enum nouveau_fdinfo_engine engine;
+ 	ktime_t active_since;
++	ktime_t dvfs_last_burst_end;
++	u64 dvfs_burst_ns;
++	u32 dvfs_ema_burst_us;
++	u8 dvfs_burst_samples;
++	u8 dvfs_cheap_strikes;
+ 	bool active_notify;
++	bool dvfs_ctx_counted;
++	bool dvfs_busy;
+ };
+ 
+ struct nouveau_fence_priv {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index cf7660c..9ab04a2 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -1490,6 +1490,10 @@ gp102_pmu_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 	INIT_WORK(&pmu->msg_work, gp102_pmu_msg_work);
+ 	INIT_WORK(&pmu->tdp_work, gp102_pmu_tdp_work);
+ 	INIT_DELAYED_WORK(&pmu->dvfs_work, gp102_pmu_dvfs_work);
++	hrtimer_init(&pmu->dvfs_attack_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	pmu->dvfs_attack_timer.function = gp102_pmu_dvfs_attack_cb;
++	atomic_set(&pmu->gfx_open_chans, 0);
++	atomic_set(&pmu->gfx_pending_chans, 0);
+ 	*ppmu = &pmu->base;
+ 	return nvkm_pmu_ctor(gp102_pmu_fwif, device, type, inst, &pmu->base);
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index 41dbb3d..7a8ffe5 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -38,6 +38,11 @@
+ #define GP102_DVFS_FB_SLOT              1
+ #define GP102_DVFS_CLK_SLOT             7
+ #define GP102_DVFS_POLL_MS              33
++#define GP102_DVFS_ATTACK_NS            (4ULL * NSEC_PER_MSEC)
++#define GP102_DVFS_CONFIRM_NS           (16ULL * NSEC_PER_MSEC)
++#define GP102_DVFS_CONFIRM_BACKOFF_MS   15000
++#define GP102_DVFS_ATTACK_MIN_TICKS     1800000ULL /* ~3.3 ms @ 540 MHz */
++#define GP102_DVFS_ATTACK_COOLDOWN_NS   (20ULL * NSEC_PER_MSEC)
+ #define GP102_DVFS_TARGET_UTIL          62
+ #define GP102_DVFS_DB_HI                75
+ #define GP102_DVFS_DB_LO                45
+@@ -46,6 +51,9 @@
+ #define GP102_DVFS_UP_AVG               50
+ #define GP102_DVFS_UP_TICKS             2
+ #define GP102_DVFS_DOWN_AVG             15
++#define GP102_DVFS_P0_HOLD_CTX_TICKS    90  /* ~3.0 s @ 33 ms with open GFX ctx */
++#define GP102_DVFS_P0_HOLD_SPEC_TICKS   15  /* ~500 ms speculative fast-attack hold */
++#define GP102_DVFS_P5_HOLD_CTX_TICKS    45  /* ~1.5 s @ 33 ms with open GFX ctx */
+ #define GP102_DVFS_P0_HOLD_IDLE_TICKS   45  /* ~1.5 s @ 33 ms without GFX ctx */
+ #define GP102_DVFS_P5_HOLD_IDLE_TICKS   30  /* ~1.0 s @ 33 ms without GFX ctx */
+ #define GP102_DVFS_GPC_DOWN_TICKS       4   /* ~132 ms hysteresis before GPC down */
+@@ -82,7 +90,7 @@
+ #define NV_THERM_FAN_PWM_PERIOD         0x0010eb20
+ #define NV_THERM_FAN_PWM_DUTY           0x0010eb24
+ 
+-#define GP102_PMU_SUPER_SURFACE_SIZE             0x00280000 /* 2.5 MiB (highest offset ~0x207400) */
++#define GP102_PMU_SUPER_SURFACE_SIZE    0x00280000 /* 2.5 MiB (highest offset ~0x207400) */
+ #define GP102_PMU_R580_OS_VER           0x02498436
+ 
+ /*
+@@ -90,41 +98,41 @@
+  * These byte offsets are relative to the base of the PMU instance
+  * allocation. The firmware uses them to find configuration and data buffers.
+  */
+-#define GP102_PMU_R580_SS_OFFSET_FBQ_MSGQ	0x010200
+-#define GP102_PMU_FBQ_MSGQ_SLOTS		16
+-#define GP102_PMU_FBQ_MSGQ_ELEM_SIZE		0x40
+-#define GP102_PMU_MSG_FLAG_EVENT		0x04
++#define GP102_PMU_R580_SS_OFFSET_FBQ_MSGQ		0x010200
++#define GP102_PMU_FBQ_MSGQ_SLOTS			16
++#define GP102_PMU_FBQ_MSGQ_ELEM_SIZE			0x40
++#define GP102_PMU_MSG_FLAG_EVENT			0x04
+ 
+-#define GP102_PMU_R580_SS_OFFSET_FAN_COOLER	0x010650
+-#define GP102_PMU_R580_SS_OFFSET_FAN_POLICY	0x011060
+-#define GP102_PMU_R580_SS_OFFSET_PWR_DEVICE	0x0132b0
+-#define GP102_PMU_R580_SS_OFFSET_PWR_EQUATION	0x01b0d0
+-#define GP102_PMU_R580_SS_OFFSET_I2C_DEVICE	0x01b6e0
+-#define GP102_PMU_R580_SS_OFFSET_I2C_RX_QUEUE	0x01b8f0
+-#define GP102_PMU_R580_SS_OFFSET_PWR_POLICY	0x01bcf0
+-#define GP102_PMU_R580_SS_OFFSET_PWR_POLICY_RELATIONSHIP	0x01f990
+-#define GP102_PMU_R580_SS_OFFSET_PWR_VIOLATION	0x01ffa0
+-#define GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL	0x0203b0
++#define GP102_PMU_R580_SS_OFFSET_FAN_COOLER		0x010650
++#define GP102_PMU_R580_SS_OFFSET_FAN_POLICY		0x011060
++#define GP102_PMU_R580_SS_OFFSET_PWR_DEVICE		0x0132b0
++#define GP102_PMU_R580_SS_OFFSET_PWR_EQUATION		0x01b0d0
++#define GP102_PMU_R580_SS_OFFSET_I2C_DEVICE		0x01b6e0
++#define GP102_PMU_R580_SS_OFFSET_I2C_RX_QUEUE		0x01b8f0
++#define GP102_PMU_R580_SS_OFFSET_PWR_POLICY		0x01bcf0
++#define GP102_PMU_R580_SS_OFFSET_PWR_POLICY_RELATIONSHIP 0x01f990
++#define GP102_PMU_R580_SS_OFFSET_PWR_VIOLATION		0x01ffa0
++#define GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL		0x0203b0
+ #define GP102_PMU_R580_SS_OFFSET_PWR_CHRELATIONSHIP	0x022de0
+-#define GP102_PMU_R580_SS_OFFSET_THERM_CHANNEL	0x0394b0
+-#define GP102_PMU_R580_SS_OFFSET_THERM_DEVICE	0x03c4b0
+-#define GP102_PMU_R580_SS_OFFSET_THERM_POLICY	0x03cae0
+-#define GP102_PMU_R580_SS_OFFSET_CLK_VIN_DEVICE	0x079500
+-#define GP102_PMU_R580_SS_OFFSET_CLK_DOMAIN	0x079d30
++#define GP102_PMU_R580_SS_OFFSET_THERM_CHANNEL		0x0394b0
++#define GP102_PMU_R580_SS_OFFSET_THERM_DEVICE		0x03c4b0
++#define GP102_PMU_R580_SS_OFFSET_THERM_POLICY		0x03cae0
++#define GP102_PMU_R580_SS_OFFSET_CLK_VIN_DEVICE		0x079500
++#define GP102_PMU_R580_SS_OFFSET_CLK_DOMAIN		0x079d30
+ #define GP102_PMU_R580_SS_OFFSET_CLK_FREQ_CONTROLLER	0x07cfa0
+-#define GP102_PMU_R580_SS_OFFSET_CLK_FLL_DEVICE	0x07ebc0
+-#define GP102_PMU_R580_SS_OFFSET_CLK_PROG	0x07f3f0
+-#define GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT	0x08a370
++#define GP102_PMU_R580_SS_OFFSET_CLK_FLL_DEVICE		0x07ebc0
++#define GP102_PMU_R580_SS_OFFSET_CLK_PROG		0x07f3f0
++#define GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT		0x08a370
+ #define GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS	0x0b8c50
+-#define GP102_PMU_R580_SS_OFFSET_VFE_EQU	0x15a2a0
+-#define GP102_PMU_R580_SS_OFFSET_VFE_VAR	0x1a23b0
+-#define GP102_PMU_R580_SS_OFFSET_VPSTATE	0x1c0200
+-#define GP102_PMU_R580_SS_OFFSET_PSTATE	0x1d1130
+-#define GP102_PMU_R580_SS_OFFSET_VOLT_DEVICE	0x1e4b50
+-#define GP102_PMU_R580_SS_OFFSET_VOLT_POLICY	0x1e5360
+-#define GP102_PMU_R580_SS_OFFSET_VOLT_RAIL	0x1e5770
+-#define GP102_PMU_R580_SS_OFFSET_SEQ_LOAD	0x206f60
+-#define GP102_PMU_R580_SS_OFFSET_LOGGER	0x260000
++#define GP102_PMU_R580_SS_OFFSET_VFE_EQU		0x15a2a0
++#define GP102_PMU_R580_SS_OFFSET_VFE_VAR		0x1a23b0
++#define GP102_PMU_R580_SS_OFFSET_VPSTATE		0x1c0200
++#define GP102_PMU_R580_SS_OFFSET_PSTATE			0x1d1130
++#define GP102_PMU_R580_SS_OFFSET_VOLT_DEVICE		0x1e4b50
++#define GP102_PMU_R580_SS_OFFSET_VOLT_POLICY		0x1e5360
++#define GP102_PMU_R580_SS_OFFSET_VOLT_RAIL		0x1e5770
++#define GP102_PMU_R580_SS_OFFSET_SEQ_LOAD		0x206f60
++#define GP102_PMU_R580_SS_OFFSET_LOGGER			0x260000
+ 
+ #define SEQ_OP_FB_STOP                  0x00030020
+ #define SEQ_OP_WAIT_NS                  0x00020013
+@@ -177,6 +185,12 @@ struct gp102_pwr_cfg {
+ 	u32 cur_mw;
+ };
+ 
++struct gp102_idle_snap {
++	u64 busy_ticks;
++	u64 fb_ticks;
++	u64 clk_ticks;
++};
++
+ struct gp102_pmu {
+ 	struct nvkm_pmu base;
+ 	struct mutex lock;
+@@ -224,10 +238,20 @@ struct gp102_pmu {
+ 	struct work_struct msg_work;
+ 	struct work_struct tdp_work;
+ 	struct delayed_work dvfs_work;
++	struct hrtimer dvfs_attack_timer;
+ 	bool idle_inited;
+ 	bool dvfs_inited;
+ 	atomic_t dvfs_active;
+ 	atomic_t dvfs_gen;
++	atomic_t dvfs_fast_attack;
++	atomic_t dvfs_attack_mode;
++	atomic_t dvfs_burst_end_seq;
++	atomic_t gfx_open_chans;
++	atomic_t gfx_pending_chans;
++	ktime_t dvfs_last_attack_arm;
++	ktime_t dvfs_last_busy_end;
++	struct gp102_idle_snap dvfs_burst_snap;
++	bool dvfs_burst_snap_valid;
+ 	u64 idle_busy_ticks;
+ 	u64 idle_fb_ticks;
+ 	u64 idle_total_ticks;
+@@ -249,6 +273,11 @@ struct gp102_pmu {
+ 	u16 dvfs_cool_ticks;
+ 	u8 dvfs_gpc_down_ticks;
+ 	u8 dvfs_idle_ticks;
++	u8 dvfs_p0_confirm_ticks;
++	bool dvfs_p0_confirmed;
++	ktime_t dvfs_p0_spec_deadline;
++	ktime_t dvfs_confirm_backoff_until;
++	int dvfs_confirm_end_seq;
+ 	u32 req_gpc_khz;
+ 	u32 eff_gpc_khz;
+ 	u32 cur_gpc_khz;
+@@ -342,6 +371,7 @@ u32 gp102_pmu_mclk_cur(struct nvkm_device *device);
+ bool gp102_pmu_mclk_fini(struct gp102_pmu *pmu);
+ 
+ /* PMU_IDLE accounting and DVFS governor (gp102_dvfs.c) */
++enum hrtimer_restart gp102_pmu_dvfs_attack_cb(struct hrtimer *timer);
+ void gp102_pmu_dvfs_work(struct work_struct *work);
+ void gp102_pmu_idle_init(struct gp102_pmu *pmu);
+ void gp102_pmu_idle_fini(struct gp102_pmu *pmu);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
+index 1ad85af..1f38119 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
+@@ -22,6 +22,56 @@ gp102_pmu_idle_reset_hw(struct gp102_pmu *pmu)
+ 			 NV_PPWR_PMU_IDLE_COUNT_RESET);
+ }
+ 
++static bool
++gp102_pmu_idle_snapshot_raw(struct gp102_pmu *pmu, struct gp102_idle_snap *snap)
++{
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	unsigned long flags;
++	ktime_t now;
++	u64 elapsed_ns;
++	u32 busy, fb, total;
++
++	spin_lock_irqsave(&pmu->idle_lock, flags);
++	if (!pmu->idle_inited || READ_ONCE(pmu->stopping) ||
++	    falcon->user != &pmu->base.subdev) {
++		spin_unlock_irqrestore(&pmu->idle_lock, flags);
++		return false;
++	}
++
++	now = ktime_get();
++	elapsed_ns = pmu->idle_last_harvest ?
++		     (u64)ktime_to_ns(ktime_sub(now, pmu->idle_last_harvest)) : 0;
++	busy = nvkm_falcon_rd32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_BUSY_SLOT)) &
++	       NV_PPWR_PMU_IDLE_COUNT_VAL_MASK;
++	fb = nvkm_falcon_rd32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_FB_SLOT)) &
++	     NV_PPWR_PMU_IDLE_COUNT_VAL_MASK;
++	total = nvkm_falcon_rd32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_CLK_SLOT)) &
++		NV_PPWR_PMU_IDLE_COUNT_VAL_MASK;
++
++	/* If the 31-bit 540 MHz counter is near/at saturation (e.g. after >3.8 s
++	 * dormancy), reset hardware counters so the new micro-window starts fresh.
++	 */
++	if (!pmu->idle_last_harvest || total >= NV_PPWR_PMU_IDLE_COUNT_VAL_MASK ||
++	    elapsed_ns >= GP102_IDLE_MAX_VALID_WINDOW_NS) {
++		gp102_pmu_idle_reset_hw(pmu);
++		pmu->idle_last_busy = busy;
++		pmu->idle_last_fb = fb;
++		pmu->idle_last_total = total;
++		pmu->idle_last_window_ns = elapsed_ns;
++		pmu->idle_last_valid = false;
++		pmu->idle_last_harvest = now;
++		snap->busy_ticks = pmu->idle_busy_ticks;
++		snap->fb_ticks = pmu->idle_fb_ticks;
++		snap->clk_ticks = pmu->idle_total_ticks;
++	} else {
++		snap->busy_ticks = pmu->idle_busy_ticks + busy;
++		snap->fb_ticks = pmu->idle_fb_ticks + fb;
++		snap->clk_ticks = pmu->idle_total_ticks + total;
++	}
++	spin_unlock_irqrestore(&pmu->idle_lock, flags);
++	return true;
++}
++
+ static bool
+ gp102_pmu_idle_harvest(struct gp102_pmu *pmu, u64 min_interval_ns,
+ 		       struct gp102_pmu_activity *out)
+@@ -173,6 +223,45 @@ gp102_pmu_gpu_busy_percent(struct nvkm_pmu *base, u32 *pct)
+ 	return 0;
+ }
+ 
++enum hrtimer_restart
++gp102_pmu_dvfs_attack_cb(struct hrtimer *timer)
++{
++	struct gp102_pmu *pmu = container_of(timer, struct gp102_pmu,
++					     dvfs_attack_timer);
++	struct nvkm_clk *clk = pmu->base.subdev.device->clk;
++
++	if (!READ_ONCE(pmu->dvfs_inited) || READ_ONCE(pmu->stopping) || !clk)
++		return HRTIMER_NORESTART;
++
++	/* Zero-MMIO hardirq check: if a GFX/compute fence submitted >=4 ms ago
++	 * is still unsignaled on the GPU, wake dvfs_work immediately.
++	 */
++	if (atomic_read(&pmu->gfx_pending_chans) > 0 &&
++	    !atomic_read(&clk->waiting)) {
++		atomic_set(&pmu->dvfs_fast_attack, 1);
++		atomic_inc(&pmu->dvfs_gen);
++		atomic_set(&pmu->dvfs_active, 1);
++		mod_delayed_work(system_highpri_wq, &pmu->dvfs_work, 0);
++	}
++	return HRTIMER_NORESTART;
++}
++
++void
++gp102_pmu_dvfs_ctx_add(struct nvkm_pmu *base)
++{
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return;
++	atomic_inc(&gp102_pmu(base)->gfx_open_chans);
++}
++
++void
++gp102_pmu_dvfs_ctx_del(struct nvkm_pmu *base)
++{
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return;
++	atomic_dec_if_positive(&gp102_pmu(base)->gfx_open_chans);
++}
++
+ void
+ gp102_pmu_dvfs_kick(struct nvkm_pmu *base)
+ {
+@@ -200,6 +289,94 @@ gp102_pmu_dvfs_kick(struct nvkm_pmu *base)
+ 	}
+ }
+ 
++int
++gp102_pmu_dvfs_busy_inc(struct nvkm_pmu *base)
++{
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return -1;
++
++	return atomic_fetch_inc(&gp102_pmu(base)->gfx_pending_chans);
++}
++
++void
++gp102_pmu_dvfs_busy_begin(struct nvkm_pmu *base, u8 attack_mode, bool idle_edge)
++{
++	struct gp102_pmu *pmu;
++	struct nvkm_clk *clk;
++
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return;
++
++	pmu = gp102_pmu(base);
++	if (!READ_ONCE(pmu->dvfs_inited) || READ_ONCE(pmu->stopping) ||
++	    !gp102_pmu_is_alive(base))
++		return;
++
++	clk = base->subdev.device->clk;
++	if (!clk || (READ_ONCE(clk->ustate_ac) != -2 && READ_ONCE(clk->ustate_dc) != -2))
++		return;
++
++	atomic_inc(&pmu->dvfs_gen);
++	smp_mb__after_atomic();
++	if (atomic_cmpxchg(&pmu->dvfs_active, 0, 1) == 0) {
++		gp102_pmu_idle_sync_dvfs(pmu);
++		queue_delayed_work(system_highpri_wq, &pmu->dvfs_work,
++				   msecs_to_jiffies(GP102_DVFS_POLL_MS));
++	}
++
++	if (attack_mode != GP102_DVFS_ATTACK_NONE && !atomic_read(&clk->waiting)) {
++		bool can_arm = idle_edge ||
++			       (attack_mode == GP102_DVFS_ATTACK_DIRECT_P0 &&
++				atomic_read(&pmu->dvfs_attack_mode) < GP102_DVFS_ATTACK_DIRECT_P0);
++
++		if (can_arm) {
++			ktime_t now = ktime_get();
++			int cur_pstate = READ_ONCE(clk->pstate);
++			u32 cur_gpc = READ_ONCE(pmu->cur_gpc_khz);
++			u32 p0_knee = READ_ONCE(pmu->vf_p0_knee_gpc_khz) ?: 1100000;
++			bool need_attack = cur_pstate < clk->state_nr - 1 ||
++					   cur_gpc < p0_knee;
++			bool upgrading = !idle_edge &&
++					 attack_mode == GP102_DVFS_ATTACK_DIRECT_P0;
++
++			if (need_attack &&
++			    (upgrading ||
++			     (u64)ktime_to_ns(ktime_sub(now, READ_ONCE(pmu->dvfs_last_attack_arm))) >=
++			     GP102_DVFS_ATTACK_COOLDOWN_NS)) {
++				struct gp102_idle_snap snap;
++
++				if (gp102_pmu_idle_snapshot_raw(pmu, &snap)) {
++					unsigned long flags;
++
++					spin_lock_irqsave(&pmu->idle_lock, flags);
++					pmu->dvfs_burst_snap = snap;
++					pmu->dvfs_burst_snap_valid = true;
++					spin_unlock_irqrestore(&pmu->idle_lock, flags);
++				}
++				atomic_set(&pmu->dvfs_attack_mode, attack_mode);
++				WRITE_ONCE(pmu->dvfs_last_attack_arm, now);
++				hrtimer_start(&pmu->dvfs_attack_timer,
++					      ns_to_ktime(GP102_DVFS_ATTACK_NS),
++					      HRTIMER_MODE_REL);
++			}
++		}
++	}
++}
++
++void
++gp102_pmu_dvfs_busy_end(struct nvkm_pmu *base)
++{
++	struct gp102_pmu *pmu;
++
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return;
++
++	pmu = gp102_pmu(base);
++	atomic_inc(&pmu->dvfs_burst_end_seq);
++	if (atomic_dec_if_positive(&pmu->gfx_pending_chans) == 0)
++		WRITE_ONCE(pmu->dvfs_last_busy_end, ktime_get());
++}
++
+ static u32
+ gp102_pmu_vf_gpc_for_uv(struct gp102_pmu *pmu, u32 max_uv)
+ {
+@@ -246,6 +423,12 @@ gp102_pmu_dvfs_reset_state(struct gp102_pmu *pmu)
+ 	pmu->dvfs_cool_ticks = 0;
+ 	pmu->dvfs_gpc_down_ticks = 0;
+ 	pmu->dvfs_idle_ticks = 0;
++	pmu->dvfs_p0_confirm_ticks = 0;
++	pmu->dvfs_p0_confirmed = false;
++	pmu->dvfs_p0_spec_deadline = 0;
++	pmu->dvfs_confirm_backoff_until = 0;
++	pmu->dvfs_confirm_end_seq = 0;
++	atomic_set(&pmu->dvfs_attack_mode, GP102_DVFS_ATTACK_NONE);
+ }
+ 
+ void
+@@ -260,8 +443,10 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 	u64 busy, fb, total;
+ 	u32 gr_util, fb_util, util, avg_load;
+ 	int ustate, cur, target, gen;
++	bool fast_attack;
+ 
+ 	gen = atomic_read(&pmu->dvfs_gen);
++	fast_attack = atomic_xchg(&pmu->dvfs_fast_attack, 0) != 0;
+ 
+ 	if (READ_ONCE(pmu->stopping) || !READ_ONCE(pmu->dvfs_inited) ||
+ 	    !gp102_pmu_is_alive(base) || !pmu->fan_inited ||
+@@ -292,6 +477,113 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 
+ 	cur = clamp(clk->pstate, 0, clk->state_nr - 1);
+ 
++	/* Fast-attack path: 4 ms after an idle->busy GFX fence submission, if
++	 * the fence is still unsignaled and the GPU is pinned busy over the
++	 * micro-window, jump straight to P0 / max boost (or GPC-first probe)
++	 * inside Frame 0.
++	 */
++	if (fast_attack) {
++		struct gp102_idle_snap snap0, snap1;
++		unsigned long flags;
++		bool valid0;
++
++		spin_lock_irqsave(&pmu->idle_lock, flags);
++		snap0 = pmu->dvfs_burst_snap;
++		valid0 = pmu->dvfs_burst_snap_valid;
++		pmu->dvfs_burst_snap_valid = false;
++		spin_unlock_irqrestore(&pmu->idle_lock, flags);
++
++		if (valid0 && atomic_read(&pmu->gfx_pending_chans) > 0 &&
++		    gp102_pmu_idle_snapshot_raw(pmu, &snap1) &&
++		    snap1.clk_ticks > snap0.clk_ticks &&
++		    (snap1.clk_ticks - snap0.clk_ticks) >= GP102_DVFS_ATTACK_MIN_TICKS) {
++			u64 dclk = snap1.clk_ticks - snap0.clk_ticks;
++			u64 dbusy = snap1.busy_ticks >= snap0.busy_ticks ?
++				    snap1.busy_ticks - snap0.busy_ticks : 0;
++			u64 dfb = snap1.fb_ticks >= snap0.fb_ticks ?
++				  snap1.fb_ticks - snap0.fb_ticks : 0;
++			u32 fgr = min_t(u32, 100, div64_u64(dbusy * 100, dclk));
++			u32 ffb = min_t(u32, 100, div64_u64(dfb * 100, dclk));
++			u32 feff = max_t(u32, fgr, min_t(u32, 100, ffb * 2));
++
++			if (feff >= 75) {
++				int mode = atomic_xchg(&pmu->dvfs_attack_mode,
++						       GP102_DVFS_ATTACK_NONE);
++				bool reset_cool = true;
++
++				if (cur < clk->state_nr - 1 || clk->pstate < 0) {
++					bool confirm_stale = (mode == GP102_DVFS_ATTACK_CONFIRM_P0) &&
++							     (atomic_read(&pmu->dvfs_burst_end_seq) !=
++							      pmu->dvfs_confirm_end_seq);
++					bool direct_p0 = !confirm_stale &&
++							 (mode == GP102_DVFS_ATTACK_DIRECT_P0 ||
++							  mode == GP102_DVFS_ATTACK_CONFIRM_P0) &&
++							 (fgr >= 85 || ffb >= 25);
++
++					if (direct_p0) {
++						nvkm_debug(&base->subdev,
++							   "PMU DVFS fast-attack: pstate %d -> %d (mode=%d gr=%u%% fb=%u%%)\n",
++							   clk->pstate, clk->state_nr - 1, mode, fgr, ffb);
++						nvkm_clk_astate(clk, clk->state_nr - 1, 0, false);
++						pmu->dvfs_p0_confirmed = false;
++						pmu->dvfs_p0_confirm_ticks = 0;
++						pmu->dvfs_p0_spec_deadline = ktime_add_ms(ktime_get(), 500);
++					} else if (!confirm_stale && READ_ONCE(pmu->clk_inited)) {
++						u32 probe_gpc = gp102_pmu_dvfs_non_p0_max_gpc(pmu, cur);
++						int end_seq = atomic_read(&pmu->dvfs_burst_end_seq);
++						int gret;
++
++						reset_cool = false;
++						gret = gp102_pmu_gpc_volt_apply(pmu, probe_gpc, true,
++										"DVFS fast-attack GPC-first");
++						/* Short fast-escape confirmation: only if GPC boost
++						 * succeeded and the same burst is still pending.
++						 */
++						if (!gret &&
++						    mode != GP102_DVFS_ATTACK_CONFIRM_P0 &&
++						    (!pmu->dvfs_confirm_backoff_until ||
++						     ktime_after(ktime_get(),
++								 pmu->dvfs_confirm_backoff_until)) &&
++						    atomic_read(&pmu->gfx_pending_chans) > 0 &&
++						    atomic_read(&pmu->dvfs_burst_end_seq) == end_seq &&
++						    !READ_ONCE(pmu->stopping)) {
++							struct gp102_idle_snap snap_post;
++
++							if (gp102_pmu_idle_snapshot_raw(pmu, &snap_post)) {
++								spin_lock_irqsave(&pmu->idle_lock, flags);
++								pmu->dvfs_burst_snap = snap_post;
++								pmu->dvfs_burst_snap_valid = true;
++								spin_unlock_irqrestore(&pmu->idle_lock, flags);
++								pmu->dvfs_confirm_end_seq = end_seq;
++								atomic_set(&pmu->dvfs_attack_mode,
++									   GP102_DVFS_ATTACK_CONFIRM_P0);
++								hrtimer_start(&pmu->dvfs_attack_timer,
++									      ns_to_ktime(GP102_DVFS_CONFIRM_NS),
++									      HRTIMER_MODE_REL);
++							}
++						}
++					} else {
++						reset_cool = false;
++					}
++				} else if (READ_ONCE(pmu->clk_inited)) {
++					u32 max_gpc = gp102_pmu_max_gpc_khz(base);
++
++					gp102_pmu_gpc_volt_apply(pmu, max_gpc, true,
++								 "DVFS fast-attack");
++				}
++				gp102_pmu_idle_sync_dvfs(pmu);
++				pmu->dvfs_hot_ticks = 0;
++				if (reset_cool)
++					pmu->dvfs_cool_ticks = 0;
++				pmu->dvfs_gpc_down_ticks = 0;
++				pmu->dvfs_idle_ticks = 0;
++			} else {
++				atomic_set(&pmu->dvfs_attack_mode, GP102_DVFS_ATTACK_NONE);
++			}
++		}
++		goto resched;
++	}
++
+ 	if (cur == clk->state_nr - 1)
+ 		gp102_pmu_vf_refresh_maybe(pmu);
+ 
+@@ -312,14 +604,53 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 	fb_util = min_t(u32, 100, div64_u64(fb * 100, total));
+ 	util = max_t(u32, gr_util, min_t(u32, 100, fb_util * 2));
+ 
++	/* Guard against active-poll window dilution if a burst started mid-tick. */
++	{
++		struct gp102_idle_snap snap0;
++		unsigned long flags;
++		bool valid0;
++
++		spin_lock_irqsave(&pmu->idle_lock, flags);
++		snap0 = pmu->dvfs_burst_snap;
++		valid0 = pmu->dvfs_burst_snap_valid;
++		pmu->dvfs_burst_snap_valid = false;
++		spin_unlock_irqrestore(&pmu->idle_lock, flags);
++
++		if (valid0 && atomic_read(&pmu->gfx_pending_chans) > 0 &&
++		    act.clk_total_ticks > snap0.clk_ticks &&
++		    (act.clk_total_ticks - snap0.clk_ticks) >= GP102_DVFS_ATTACK_MIN_TICKS) {
++			u64 dclk = act.clk_total_ticks - snap0.clk_ticks;
++			u64 dbusy = act.busy_total_ticks >= snap0.busy_ticks ?
++				    act.busy_total_ticks - snap0.busy_ticks : 0;
++			u64 dfb = act.fb_total_ticks >= snap0.fb_ticks ?
++				  act.fb_total_ticks - snap0.fb_ticks : 0;
++			u32 bgr = min_t(u32, 100, div64_u64(dbusy * 100, dclk));
++			u32 bfb = min_t(u32, 100, div64_u64(dfb * 100, dclk));
++
++			util = max_t(u32, util, max_t(u32, bgr, min_t(u32, 100, bfb * 2)));
++		}
++	}
++
+ 	avg_load = (pmu->dvfs_avg_load + util) / 2;
+ 	pmu->dvfs_avg_load = avg_load;
+ 
++	/* Confirm a speculative fast-attack P0 promotion only on fresh measured
++	 * raw utilization (never seeded avg_load) so a single-frame excursion
++	 * drops back after a short ~500 ms hold instead of 3 s.
++	 */
++	if (cur == clk->state_nr - 1 && !pmu->dvfs_p0_confirmed && util >= 25) {
++		if (++pmu->dvfs_p0_confirm_ticks >= 2) {
++			pmu->dvfs_p0_confirmed = true;
++			pmu->dvfs_confirm_backoff_until = 0;
++		}
++	}
++
+ 	target = cur;
+ 
+ 	{
+ 		struct gp102_disp_sync sync;
+ 		u32 min_gpc, max_gpc, cur_gpc, desired_gpc, cur_ndiv, new_ndiv;
++		bool has_ctx = atomic_read(&pmu->gfx_open_chans) > 0;
+ 		bool multi_head;
+ 
+ 		gp102_pmu_find_sync_head(device, &sync);
+@@ -356,6 +687,8 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 			pmu->dvfs_hot_ticks = 0;
+ 			pmu->dvfs_cool_ticks = 0;
+ 			pmu->dvfs_idle_ticks = 0;
++			pmu->dvfs_p0_confirmed = true;
++			pmu->dvfs_confirm_backoff_until = 0;
+ 		} else if (cur < clk->state_nr - 1 &&
+ 			   (util >= GP102_DVFS_JUMP_UTIL ||
+ 			    (avg_load >= GP102_DVFS_UP_AVG &&
+@@ -365,17 +698,47 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 			if (++pmu->dvfs_hot_ticks >= GP102_DVFS_UP_TICKS) {
+ 				target = clk->state_nr - 1;
+ 				pmu->dvfs_hot_ticks = 0;
++				pmu->dvfs_p0_confirmed = true;
++				pmu->dvfs_confirm_backoff_until = 0;
+ 			}
+ 		} else {
+ 			pmu->dvfs_hot_ticks = 0;
+-			if (avg_load <= GP102_DVFS_DOWN_AVG && util < GP102_DVFS_DB_LO) {
+-				u16 hold_ticks = (cur == clk->state_nr - 1) ?
+-						 GP102_DVFS_P0_HOLD_IDLE_TICKS :
+-						 GP102_DVFS_P5_HOLD_IDLE_TICKS;
++			/* Unconfirmed speculative P0 expires on a strict elapsed-time
++			 * deadline (~500 ms) even under light 16-24% load that sits
++			 * above DOWN_AVG (15%) but below confirmation (25%).
++			 */
++			if (cur == clk->state_nr - 1 && !pmu->dvfs_p0_confirmed &&
++			    pmu->dvfs_p0_spec_deadline &&
++			    ktime_after(ktime_get(), pmu->dvfs_p0_spec_deadline)) {
++				target = cur - 1;
++				pmu->dvfs_cool_ticks = 0;
++				pmu->dvfs_p0_spec_deadline = 0;
++				pmu->dvfs_confirm_backoff_until =
++					ktime_add_ms(ktime_get(),
++						     GP102_DVFS_CONFIRM_BACKOFF_MS);
++			} else if (avg_load <= GP102_DVFS_DOWN_AVG && util < GP102_DVFS_DB_LO) {
++				u16 hold_ticks;
++
++				if (cur == clk->state_nr - 1) {
++					if (!pmu->dvfs_p0_confirmed)
++						hold_ticks = GP102_DVFS_P0_HOLD_SPEC_TICKS;
++					else
++						hold_ticks = has_ctx ? GP102_DVFS_P0_HOLD_CTX_TICKS :
++								       GP102_DVFS_P0_HOLD_IDLE_TICKS;
++				} else {
++					hold_ticks = has_ctx ? GP102_DVFS_P5_HOLD_CTX_TICKS :
++							       GP102_DVFS_P5_HOLD_IDLE_TICKS;
++				}
+ 
+ 				if (cur > 0 && ++pmu->dvfs_cool_ticks >= hold_ticks) {
+ 					target = cur - 1;
+ 					pmu->dvfs_cool_ticks = 0;
++					if (cur == clk->state_nr - 1 && !pmu->dvfs_p0_confirmed) {
++						pmu->dvfs_p0_spec_deadline = 0;
++						pmu->dvfs_confirm_backoff_until =
++							ktime_add_ms(ktime_get(),
++								     GP102_DVFS_CONFIRM_BACKOFF_MS);
++					}
+ 				}
+ 			} else if (avg_load >= GP102_DVFS_DB_LO || util >= GP102_DVFS_DB_HI) {
+ 				pmu->dvfs_cool_ticks = 0;
+@@ -388,8 +751,9 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 			bool stepping_up = clk->pstate >= 0 && target > cur;
+ 
+ 			nvkm_debug(&base->subdev,
+-				   "PMU DVFS: pstate %d -> %d (gr=%u%% fb=%u%% avg=%u%%)\n",
+-				   clk->pstate, target, gr_util, fb_util, avg_load);
++				   "PMU DVFS: pstate %d -> %d (gr=%u%% fb=%u%% avg=%u%% ctx=%u)\n",
++				   clk->pstate, target, gr_util, fb_util, avg_load,
++				   has_ctx ? 1 : 0);
+ 			nvkm_clk_astate(clk, target, 0, false);
+ 			pmu->dvfs_avg_load = stepping_up ? 65 : avg_load;
+ 			pmu->dvfs_hot_ticks = 0;
+@@ -560,14 +924,17 @@ gp102_pmu_dvfs_init(struct gp102_pmu *pmu)
+ 	gp102_pmu_idle_sync_dvfs(pmu);
+ 
+ 	gp102_pmu_dvfs_reset_state(pmu);
++	pmu->dvfs_burst_snap_valid = false;
++	pmu->dvfs_last_attack_arm = 0;
++	atomic_set(&pmu->dvfs_fast_attack, 0);
+ 	atomic_set(&pmu->dvfs_active, 0);
+ 	atomic_set(&pmu->dvfs_gen, 0);
+ 	WRITE_ONCE(pmu->dvfs_inited, true);
+ 
+ 	nvkm_info(&pmu->base.subdev,
+-		  "PMU DVFS governor ready (slots %u/%u/%u, poll %ums, idle-dormant)\n",
++		  "PMU DVFS governor ready (slots %u/%u/%u, poll %ums, fast-attack %llums, idle-dormant)\n",
+ 		  GP102_DVFS_BUSY_SLOT, GP102_DVFS_FB_SLOT, GP102_DVFS_CLK_SLOT,
+-		  GP102_DVFS_POLL_MS);
++		  GP102_DVFS_POLL_MS, GP102_DVFS_ATTACK_NS / NSEC_PER_MSEC);
+ 	gp102_pmu_dvfs_kick(&pmu->base);
+ }
+ 
+@@ -576,8 +943,11 @@ gp102_pmu_dvfs_fini(struct gp102_pmu *pmu)
+ {
+ 	WRITE_ONCE(pmu->dvfs_inited, false);
+ 	smp_mb();
++	hrtimer_cancel(&pmu->dvfs_attack_timer);
+ 	cancel_delayed_work_sync(&pmu->dvfs_work);
++	atomic_set(&pmu->dvfs_fast_attack, 0);
+ 	atomic_set(&pmu->dvfs_active, 0);
++	pmu->dvfs_burst_snap_valid = false;
+ 	gp102_pmu_dvfs_reset_state(pmu);
+ }
+ 
+-- 
+2.47.3
+

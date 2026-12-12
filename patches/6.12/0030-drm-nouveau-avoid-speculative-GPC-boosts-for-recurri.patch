@@ -1,0 +1,95 @@
+From 6a9ae2cf8c9ab15c9ef6219b9399a879974036df Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 10:35:20 +1300
+Subject: [PATCH 30/41] drm/nouveau: avoid speculative GPC boosts for recurring
+ isolated repaints
+
+With auto active on a GTX 1080, a 1 Hz burst repeatedly drove GPC
+from 139 to 607 MHz at P8. After two cheap isolated bursts, skip
+the early probe while submissions stay sparse. Keep the parked
+wake path and restore early probing for back-to-back frames.
+
+At the P8 floor, defer a first busy sample from idle if no graphics
+work remains pending. Retain its contribution to the load average
+so sustained work still scales on the next poll.
+---
+ nouveau_fence.c              | 13 +++++++++----
+ nvkm/subdev/pmu/gp102_dvfs.c | 13 ++++++++++---
+ 2 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.c b/drivers/gpu/drm/nouveau/nouveau_fence.c
+index 3eca26d..022c33b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.c
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.c
+@@ -352,8 +352,9 @@ nouveau_fence_emit(struct nouveau_fence *fence)
+ 		if (fctx->dvfs_pmu && fctx->engine == NOUVEAU_FDINFO_ENGINE_GFX &&
+ 		    !list_empty(&fctx->pending) && !fctx->dvfs_busy) {
+ 			ktime_t now = ktime_get();
+-			bool parked_wake = fctx->dvfs_last_burst_end &&
+-					   ktime_ms_delta(now, fctx->dvfs_last_burst_end) >= 10000;
++			s64 gap_ms = fctx->dvfs_last_burst_end ?
++				     ktime_ms_delta(now, fctx->dvfs_last_burst_end) : -1;
++			bool parked_wake = gap_ms >= 10000;
+ 
+ 			/* Age out cheap-repaint history after a >= 10 s quiet spell so
+ 			 * a parked context (e.g. WebGL) explicitly earns a direct P0
+@@ -369,8 +370,12 @@ nouveau_fence_emit(struct nouveau_fence *fence)
+ 			if (parked_wake) {
+ 				attack_mode = GP102_DVFS_ATTACK_DIRECT_P0;
+ 			} else if (fctx->dvfs_cheap_strikes >= 2) {
+-				if (fctx->dvfs_burst_samples < 4 ||
+-				    fctx->dvfs_ema_burst_us >= 3000)
++				/* A recurring isolated repaint can saturate P8 for
++				 * 4 ms. Let the normal poll handle it. Re-enable the
++				 * early probe as soon as frames arrive back to back.
++				 */
++				if (gap_ms < 150 && (fctx->dvfs_burst_samples < 4 ||
++						     fctx->dvfs_ema_burst_us >= 3000))
+ 					attack_mode = GP102_DVFS_ATTACK_GPC_FIRST;
+ 			} else if (fctx->dvfs_burst_samples < 4 ||
+ 				   fctx->dvfs_ema_burst_us >= 8000) {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
+index 1f38119..94788b9 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
+@@ -443,7 +443,7 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 	u64 busy, fb, total;
+ 	u32 gr_util, fb_util, util, avg_load;
+ 	int ustate, cur, target, gen;
+-	bool fast_attack;
++	bool fast_attack, from_idle;
+ 
+ 	gen = atomic_read(&pmu->dvfs_gen);
+ 	fast_attack = atomic_xchg(&pmu->dvfs_fast_attack, 0) != 0;
+@@ -631,6 +631,7 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 		}
+ 	}
+ 
++	from_idle = !pmu->dvfs_avg_load;
+ 	avg_load = (pmu->dvfs_avg_load + util) / 2;
+ 	pmu->dvfs_avg_load = avg_load;
+ 
+@@ -778,7 +779,14 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 			}
+ 
+ 			desired_gpc = cur_gpc;
+-			if (util >= GP102_DVFS_JUMP_UTIL) {
++			/* Avoid chasing an already completed burst from the P8
++			 * floor. Keep its load in the average so the next busy
++			 * sample can boost even without a pending graphics fence.
++			 */
++			if (!cur && cur_gpc == min_gpc && from_idle &&
++			    !atomic_read(&pmu->gfx_pending_chans)) {
++				pmu->dvfs_gpc_down_ticks = 0;
++			} else if (util >= GP102_DVFS_JUMP_UTIL) {
+ 				desired_gpc = max_gpc;
+ 				pmu->dvfs_gpc_down_ticks = 0;
+ 			} else if (avg_load > db_hi || util > db_hi) {
+@@ -950,4 +958,3 @@ gp102_pmu_dvfs_fini(struct gp102_pmu *pmu)
+ 	pmu->dvfs_burst_snap_valid = false;
+ 	gp102_pmu_dvfs_reset_state(pmu);
+ }
+-
+-- 
+2.47.3
+

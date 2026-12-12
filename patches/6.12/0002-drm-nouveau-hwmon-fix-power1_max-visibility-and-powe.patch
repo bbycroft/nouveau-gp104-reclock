@@ -1,0 +1,53 @@
+From a038197723e3932dc44aad3205cd4006acc14374 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sun, 6 Dec 2026 09:17:58 +1300
+Subject: [PATCH 02/41] drm/nouveau/hwmon: fix power1_max visibility and power
+ limit units
+
+nouveau_info[] currently registers HWMON_P_CAP_MAX, while
+nouveau_power_is_visible() and nouveau_power_read() handle
+hwmon_power_max (HWMON_P_MAX), leaving power1_max permanently hidden.
+
+In addition, nvbios_power_budget_entry() parses the VBIOS power budget
+table entries (v0x20/v0x30) in milliwatts and stores them directly in
+iccsense->power_w_max and iccsense->power_w_crit, but
+nouveau_power_read() returns those raw values unscaled. Because the
+hwmon ABI specifies power attributes in microwatts, tools such as
+lm-sensors report the power limits 1000x too low (e.g. 216.00 mW
+instead of 216.00 W).
+
+Register HWMON_P_MAX to match the existing hwmon_power_max handlers,
+and scale power_w_max and power_w_crit by 1000 when reading.
+---
+ nouveau_hwmon.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.c b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+index 5c07a9e..28892f3 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.c
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+@@ -228,7 +228,7 @@ static const struct hwmon_channel_info * const nouveau_info[] = {
+ 	HWMON_CHANNEL_INFO(pwm,
+ 			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
+ 	HWMON_CHANNEL_INFO(power,
+-			   HWMON_P_INPUT | HWMON_P_CAP_MAX | HWMON_P_CRIT),
++			   HWMON_P_INPUT | HWMON_P_MAX | HWMON_P_CRIT),
+ 	NULL
+ };
+ 
+@@ -508,10 +508,10 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
+ 		*val = nvkm_iccsense_read_all(iccsense);
+ 		break;
+ 	case hwmon_power_max:
+-		*val = iccsense->power_w_max;
++		*val = (long)iccsense->power_w_max * 1000;
+ 		break;
+ 	case hwmon_power_crit:
+-		*val = iccsense->power_w_crit;
++		*val = (long)iccsense->power_w_crit * 1000;
+ 		break;
+ 	default:
+ 		return -EOPNOTSUPP;
+-- 
+2.47.3
+

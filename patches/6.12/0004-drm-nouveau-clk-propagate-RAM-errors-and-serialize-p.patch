@@ -1,0 +1,120 @@
+From cd7f554484714467319fd51fc00069d3c1e09943 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 20:59:45 +1300
+Subject: [PATCH 04/41] drm/nouveau/clk: propagate RAM errors and serialize
+ pstate work
+
+nvkm_pstate_prog() previously recorded clk->pstate = pstatei before
+programming RAM or core clocks, and ignored errors returned by
+ram->func->calc()/prog() after ram->func->tidy(). A RAM failure therefore
+proceeded straight into nvkm_cstate_prog() (which could boost core clocks
+or lower voltage against failed memory) and left clk->pstate set to the
+failed target so retries were skipped. In addition, clearing clk->waiting
+at the start of nvkm_pstate_work() let nvkm_pstate_calc(clk, true) return
+while an MCLK/pstate transition was still in flight.
+
+- Preserve RAM calc/prog errors across ram->func->tidy() and abort before
+  nvkm_cstate_prog() on failure.
+- Mark clk->pstate = -1 on any RAM or cstate failure so retries and
+  rollbacks are not skipped by nvkm_pstate_work(), committing
+  clk->pstate = pstatei only after both RAM and core programming succeed.
+- In nvkm_cstate_prog(), do not lower voltage or fan speed when
+  clk->func->calc()/prog() fails.
+- Track in-flight nvkm_pstate_work() state in clk->waiting and use
+  flush_work(&clk->work) when waiting in nvkm_pstate_calc(), and seed
+  clk->pwrsrc in nvkm_clk_init().
+---
+ nvkm/subdev/clk/base.c | 26 ++++++++++++++++++++------
+ 1 file changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+index e653993..be00e91 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+@@ -198,7 +198,7 @@ nvkm_cstate_prog(struct nvkm_clk *clk, struct nvkm_pstate *pstate, int cstatei)
+ 		clk->func->tidy(clk);
+ 	}
+ 
+-	if (volt) {
++	if (!ret && volt) {
+ 		int err = nvkm_volt_set_id(volt, cstate->voltage,
+ 					   pstate->base.voltage, clk->temp, -1);
+ 
+@@ -206,7 +206,7 @@ nvkm_cstate_prog(struct nvkm_clk *clk, struct nvkm_pstate *pstate, int cstatei)
+ 			nvkm_error(subdev, "failed to lower voltage: %d\n", err);
+ 	}
+ 
+-	if (therm) {
++	if (!ret && therm) {
+ 		int err = nvkm_therm_cstate(therm, pstate->fanspeed, -1);
+ 
+ 		if (err && err != -ENODEV)
+@@ -280,7 +280,6 @@ nvkm_pstate_prog(struct nvkm_clk *clk, int pstatei)
+ 	}
+ 
+ 	nvkm_debug(subdev, "setting performance state %d\n", pstatei);
+-	clk->pstate = pstatei;
+ 
+ 	nvkm_pcie_set_link(pci, pstate->pcie_speed, pstate->pcie_width);
+ 
+@@ -293,9 +292,22 @@ nvkm_pstate_prog(struct nvkm_clk *clk, int pstatei)
+ 				ret = ram->func->prog(ram);
+ 		} while (ret > 0);
+ 		ram->func->tidy(ram);
++		if (ret) {
++			nvkm_error(subdev, "failed to program ram for pstate %d: %d\n",
++				   pstatei, ret);
++			clk->pstate = -1;
++			return ret;
++		}
+ 	}
+ 
+-	return nvkm_cstate_prog(clk, pstate, NVKM_CLK_CSTATE_HIGHEST);
++	ret = nvkm_cstate_prog(clk, pstate, NVKM_CLK_CSTATE_HIGHEST);
++	if (ret) {
++		clk->pstate = -1;
++		return ret;
++	}
++
++	clk->pstate = pstatei;
++	return 0;
+ }
+ 
+ static void
+@@ -305,7 +317,7 @@ nvkm_pstate_work(struct work_struct *work)
+ 	struct nvkm_subdev *subdev = &clk->subdev;
+ 	int pstate;
+ 
+-	if (!atomic_xchg(&clk->waiting, 0))
++	if (atomic_cmpxchg(&clk->waiting, 1, 2) != 1)
+ 		return;
+ 	clk->pwrsrc = power_supply_is_system_supplied();
+ 
+@@ -331,6 +343,7 @@ nvkm_pstate_work(struct work_struct *work)
+ 		}
+ 	}
+ 
++	atomic_cmpxchg(&clk->waiting, 2, 0);
+ 	wake_up_all(&clk->wait);
+ }
+ 
+@@ -340,7 +353,7 @@ nvkm_pstate_calc(struct nvkm_clk *clk, bool wait)
+ 	atomic_set(&clk->waiting, 1);
+ 	schedule_work(&clk->work);
+ 	if (wait)
+-		wait_event(clk->wait, !atomic_read(&clk->waiting));
++		flush_work(&clk->work);
+ 	return 0;
+ }
+ 
+@@ -617,6 +630,7 @@ nvkm_clk_init(struct nvkm_subdev *subdev)
+ 	if (clk->func->init)
+ 		return clk->func->init(clk);
+ 
++	clk->pwrsrc = power_supply_is_system_supplied();
+ 	clk->astate = clk->state_nr - 1;
+ 	clk->dstate = 0;
+ 	clk->pstate = -1;
+-- 
+2.47.3
+

@@ -1,0 +1,118 @@
+From b282a400a7c3a8dd37a01bd9b208b9edfb7dd331 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sun, 6 Dec 2026 13:47:11 +1300
+Subject: [PATCH 03/41] drm/nouveau/hwmon: report absolute temperature
+ hysteresis values
+
+The Linux hwmon sysfs ABI defines temp1_{max,crit,emergency}_hyst and temp1_auto_point1_temp_hyst as absolute temperatures in millidegrees Celsius, whereas nvkm_therm stores hysteresis as a delta below each threshold.
+
+Convert between nvkm deltas and absolute hwmon temperatures on both reads and writes, clamping written deltas to [0, 255].
+---
+ nouveau_hwmon.c | 41 ++++++++++++++++++++++++++++-------------
+ 1 file changed, 28 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.c b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+index 28892f3..6ef1da2 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.c
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+@@ -86,9 +86,10 @@ nouveau_hwmon_temp1_auto_point1_temp_hyst(struct device *d,
+ 	struct drm_device *dev = dev_get_drvdata(d);
+ 	struct nouveau_drm *drm = nouveau_drm(dev);
+ 	struct nvkm_therm *therm = nvxx_therm(drm);
++	int thrs = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_FAN_BOOST);
++	int hyst = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_FAN_BOOST_HYST);
+ 
+-	return sysfs_emit(buf, "%d\n",
+-			  therm->attr_get(therm, NVKM_THERM_ATTR_THRS_FAN_BOOST_HYST) * 1000);
++	return sysfs_emit(buf, "%d\n", (thrs - hyst) * 1000);
+ }
+ static ssize_t
+ nouveau_hwmon_set_temp1_auto_point1_temp_hyst(struct device *d,
+@@ -98,13 +99,15 @@ nouveau_hwmon_set_temp1_auto_point1_temp_hyst(struct device *d,
+ 	struct drm_device *dev = dev_get_drvdata(d);
+ 	struct nouveau_drm *drm = nouveau_drm(dev);
+ 	struct nvkm_therm *therm = nvxx_therm(drm);
+-	long value;
++	long value, delta;
+ 
+ 	if (kstrtol(buf, 10, &value))
+ 		return -EINVAL;
+ 
++	delta = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_FAN_BOOST) -
++		value / 1000;
+ 	therm->attr_set(therm, NVKM_THERM_ATTR_THRS_FAN_BOOST_HYST,
+-			value / 1000);
++			clamp_t(long, delta, 0, 255));
+ 
+ 	return count;
+ }
+@@ -385,7 +388,8 @@ nouveau_temp_read(struct device *dev, u32 attr, int channel, long *val)
+ 					* 1000;
+ 		break;
+ 	case hwmon_temp_max_hyst:
+-		*val = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_DOWN_CLK_HYST)
++		*val = (therm->attr_get(therm, NVKM_THERM_ATTR_THRS_DOWN_CLK) -
++			therm->attr_get(therm, NVKM_THERM_ATTR_THRS_DOWN_CLK_HYST))
+ 					* 1000;
+ 		break;
+ 	case hwmon_temp_crit:
+@@ -393,7 +397,8 @@ nouveau_temp_read(struct device *dev, u32 attr, int channel, long *val)
+ 					* 1000;
+ 		break;
+ 	case hwmon_temp_crit_hyst:
+-		*val = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_CRITICAL_HYST)
++		*val = (therm->attr_get(therm, NVKM_THERM_ATTR_THRS_CRITICAL) -
++			therm->attr_get(therm, NVKM_THERM_ATTR_THRS_CRITICAL_HYST))
+ 					* 1000;
+ 		break;
+ 	case hwmon_temp_emergency:
+@@ -401,7 +406,8 @@ nouveau_temp_read(struct device *dev, u32 attr, int channel, long *val)
+ 					* 1000;
+ 		break;
+ 	case hwmon_temp_emergency_hyst:
+-		*val = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_SHUTDOWN_HYST)
++		*val = (therm->attr_get(therm, NVKM_THERM_ATTR_THRS_SHUTDOWN) -
++			therm->attr_get(therm, NVKM_THERM_ATTR_THRS_SHUTDOWN_HYST))
+ 					* 1000;
+ 		break;
+ 	default:
+@@ -534,21 +540,30 @@ nouveau_temp_write(struct device *dev, u32 attr, int channel, long val)
+ 	case hwmon_temp_max:
+ 		return therm->attr_set(therm, NVKM_THERM_ATTR_THRS_DOWN_CLK,
+ 					val / 1000);
+-	case hwmon_temp_max_hyst:
++	case hwmon_temp_max_hyst: {
++		long delta = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_DOWN_CLK) -
++			     val / 1000;
+ 		return therm->attr_set(therm, NVKM_THERM_ATTR_THRS_DOWN_CLK_HYST,
+-					val / 1000);
++				       clamp_t(long, delta, 0, 255));
++	}
+ 	case hwmon_temp_crit:
+ 		return therm->attr_set(therm, NVKM_THERM_ATTR_THRS_CRITICAL,
+ 					val / 1000);
+-	case hwmon_temp_crit_hyst:
++	case hwmon_temp_crit_hyst: {
++		long delta = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_CRITICAL) -
++			     val / 1000;
+ 		return therm->attr_set(therm, NVKM_THERM_ATTR_THRS_CRITICAL_HYST,
+-					val / 1000);
++				       clamp_t(long, delta, 0, 255));
++	}
+ 	case hwmon_temp_emergency:
+ 		return therm->attr_set(therm, NVKM_THERM_ATTR_THRS_SHUTDOWN,
+ 					val / 1000);
+-	case hwmon_temp_emergency_hyst:
++	case hwmon_temp_emergency_hyst: {
++		long delta = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_SHUTDOWN) -
++			     val / 1000;
+ 		return therm->attr_set(therm, NVKM_THERM_ATTR_THRS_SHUTDOWN_HYST,
+-					val / 1000);
++				       clamp_t(long, delta, 0, 255));
++	}
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+-- 
+2.47.3
+

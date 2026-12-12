@@ -1,0 +1,130 @@
+From 6be1f4ab9846ab2ae0b0dc2a099ea9380f024b98 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:59 +1300
+Subject: [PATCH 25/41] drm/nouveau/clk/gp104: wire pstate reclocking via volt,
+ ram, and PMU
+
+Enable allow_reclock on GP104 and implement gp104_clk_calc/prog to
+coordinate pstate transitions across ramgp102 and the Level-2 PMU AVFS
+NAFLL GPC/voltage path (gp102_pmu_gpc_set()).
+
+Use gp102_pmu_max_gpc_khz() for the P0 VFE boost ceiling while honoring
+VBIOS nominal targets in manual mode and smooth step-down floors in auto
+mode.
+---
+ nvkm/subdev/clk/gp104.c | 58 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp104.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp104.c
+index f739721..8a53a6a 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp104.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp104.c
+@@ -1,22 +1,25 @@
+ // SPDX-License-Identifier: MIT
+ /*
+- * GP104 (and other Pascal dGPU) clock read. Parse/print only.
++ * GP104 (and other Pascal dGPU) clock driver.
+  *
+  * PLL/divider read helpers derived from gk104.c (Copyright 2012 Red Hat Inc.,
+  * Authors: Ben Skeggs, Roy Spliet).
+- * GPC is driven via AVFS NAFLL (0x1e0258 SW_OVERRIDE/VR, 0x1e0250 live).
+- * Memory is driven via REFMPLL / DRAMPLL selected by 0x1373f4.
+- * calc/prog are no-ops; allow_reclock is false.
++ * GPC is not Kepler idx 0 (0x137000 is absent, 0xbadf5040). Pascal drives GPC
++ * via AVFS NAFLLs (0x1e0258 / 0x1e0250) and memory via MPLL (0x1373f4).
+  */
+ #define gp104_clk(p) container_of((p), struct gp104_clk, base)
+ #include "priv.h"
+ #include "pll.h"
+ 
+ #include <subdev/gsp.h>
++#include <subdev/pmu.h>
+ #include <subdev/timer.h>
++#include <subdev/volt.h>
+ 
+ struct gp104_clk {
+ 	struct nvkm_clk base;
++	u32 target_gpc_khz;
++	u32 target_mem_khz;
+ };
+ 
+ static u32 read_div(struct gp104_clk *, int, u32, u32);
+@@ -128,10 +131,12 @@ read_clk(struct gp104_clk *clk, int idx)
+ 	struct nvkm_device *device = clk->base.subdev.device;
+ 	u32 sctl, sclk, sdiv;
+ 
++	/* Kepler CLK0 (0x137000/0x137250) is absent on Pascal (0xbadf5040). */
+ 	if (idx == 0)
+ 		return 0;
+ 
+ 	sctl = nvkm_rd32(device, 0x137250 + (idx * 4));
++
+ 	if (idx < 7) {
+ 		u32 ssel = nvkm_rd32(device, 0x137100);
+ 
+@@ -235,13 +240,54 @@ gp104_clk_read(struct nvkm_clk *base, enum nv_clk_src src)
+ static int
+ gp104_clk_calc(struct nvkm_clk *base, struct nvkm_cstate *cstate)
+ {
++	struct gp104_clk *clk = gp104_clk(base);
++	u32 mem = cstate->domain[nv_clk_src_mem];
++	u32 gpc = cstate->domain[nv_clk_src_gpc];
++	int ustate = base->pwrsrc ? READ_ONCE(base->ustate_ac) :
++				    READ_ONCE(base->ustate_dc);
++
++	if (!mem)
++		mem = 405000;
++
++	if (mem >= 4000000) {
++		/* P0 (5005 MHz GDDR5X MCLK, up to PMU VFE boost ceiling at rel_max_uv) */
++		u32 max_gpc = gp102_pmu_max_gpc_khz(base->subdev.device->pmu);
++
++		if (max_gpc)
++			gpc = max_gpc;
++		else if (!gpc)
++			gpc = base->boost_khz ?: 1733000;
++	} else if (mem >= 600000) {
++		/* P5 (810 MHz MCLK): avoid bumping up to 810 MHz when auto steps down from P0 */
++		if (ustate == -2 && base->pstate > 1)
++			gpc = 405000;
++		else if (!gpc)
++			gpc = 810000;
++	} else {
++		/* P8 (405 MHz MCLK): manual uses VBIOS gpc_nom (607 MHz), auto idles at 139 MHz */
++		if (ustate == -2 || !gpc)
++			gpc = 139000;
++	}
++
++	clk->target_mem_khz = mem;
++	clk->target_gpc_khz = gpc;
+ 	return 0;
+ }
+ 
+ static int
+ gp104_clk_prog(struct nvkm_clk *base)
+ {
+-	return 0;
++	struct gp104_clk *clk = gp104_clk(base);
++	struct nvkm_pmu *pmu = base->subdev.device->pmu;
++
++	if (!gp102_pmu_is_alive(pmu))
++		return -ENODEV;
++
++	/* MCLK has already been programmed by fb->ram->func->prog() in
++	 * nvkm_pstate_prog(); delegate GPC + NVVDD transition to PMU under
++	 * its single transition lock.
++	 */
++	return gp102_pmu_gpc_set(pmu, clk->target_gpc_khz);
+ }
+ 
+ static void
+@@ -280,5 +326,5 @@ gp104_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 		return -ENOMEM;
+ 	*pclk = &clk->base;
+ 
+-	return nvkm_clk_ctor(&gp104_clk, device, type, inst, false, &clk->base);
++	return nvkm_clk_ctor(&gp104_clk, device, type, inst, true, &clk->base);
+ }
+-- 
+2.47.3
+

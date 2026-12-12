@@ -1,0 +1,191 @@
+From 8e4106c51ccb76889bebf93d49f8b8b32b85ee87 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:59 +1300
+Subject: [PATCH 24/41] drm/nouveau/fb/ramgp102: add M0209 PATRAM and GDDR5X
+ reclocking
+
+Load the 96-entry GDDR5X link-training pattern table from VBIOS M0209
+into both FBPA subpartitions during ram_init, and wire gp102_ram_calc/
+prog/tidy to delegate GDDR5X MCLK transitions to gp102_pmu_mclk_set().
+
+Track M0209 PATRAM load status and reject non-GDDR5X, missing PATRAM,
+dead Level-2 PMU, or unsupported MCLK profiles before attempting a
+transition.
+---
+ nvkm/subdev/fb/ramgp102.c | 143 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 139 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp102.c
+index b6b6ee5..e5b8238 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp102.c
+@@ -1,11 +1,140 @@
+ // SPDX-License-Identifier: MIT
++#define gp102_ram(p) container_of((p), struct gp102_ram, base)
+ #include "ram.h"
+ 
+ #include <subdev/bios.h>
++#include <subdev/bios/M0209.h>
++#include <subdev/pmu.h>
++#include <subdev/volt.h>
++
++struct gp102_ram {
++	struct nvkm_ram base;
++	bool patram_loaded;
++};
++
++static bool
++gp102_ram_patram_init(struct nvkm_ram *ram)
++{
++	struct nvkm_subdev *subdev = &ram->fb->subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_bios *bios = device->bios;
++	struct nvbios_M0209E m1e, m3e;
++	struct nvbios_M0209S *m1 = NULL, *m3 = NULL, *remap = NULL;
++	bool loaded = false;
++	u8 ver, hdr, cnt, len;
++	int i;
++
++	if (!bios || ram->type != NVKM_RAM_TYPE_GDDR5X)
++		return false;
++
++	if (!nvbios_M0209Ep(bios, 1, &ver, &hdr, &cnt, &len, &m1e) ||
++	    !nvbios_M0209Ep(bios, 3, &ver, &hdr, &cnt, &len, &m3e))
++		return false;
++
++	m1 = kmalloc(sizeof(*m1), GFP_KERNEL);
++	m3 = kmalloc(sizeof(*m3), GFP_KERNEL);
++	remap = kmalloc(sizeof(*remap), GFP_KERNEL);
++	if (!m1 || !m3 || !remap)
++		goto out;
++
++	if (!nvbios_M0209Sp(bios, 1, 0, &ver, &hdr, m1) ||
++	    !nvbios_M0209Sp(bios, 3, 0, &ver, &hdr, m3))
++		goto out;
++
++	if (m1e.v02_07 == 2) {
++		if (!nvbios_M0209Sp(bios, m1e.v03, 0, &ver, &hdr, remap))
++			goto out;
++		for (i = 0; i < 96; i++) {
++			if (m1->data[i] >= ARRAY_SIZE(remap->data))
++				goto out;
++			m1->data[i] = remap->data[m1->data[i]];
++		}
++	}
++
++	for (i = 0; i < 96; i++) {
++		u32 meta = (m3->data[i] & 0xf) | ((m3->data[i] & 0xf) << 4);
++		u32 dq = m1->data[i];
++		int j;
++
++		for (j = 0; j < 8; j += 4) {
++			nvkm_wr32(device, 0x009a0968 + j, i << 8);
++			nvkm_wr32(device, 0x009a0920 + j, 0x00000000 | meta);
++			nvkm_wr32(device, 0x009a0918 + j, dq);
++			nvkm_wr32(device, 0x009a0920 + j, 0x00000100 | meta);
++			nvkm_wr32(device, 0x009a0918 + j, dq);
++		}
++	}
++
++	nvkm_info(subdev, "loaded 96 GDDR5X PATRAM entries from VBIOS M0209 (dq0=%08x meta0=%02x)\n",
++		  m1->data[0], (m3->data[0] & 0xf) | ((m3->data[0] & 0xf) << 4));
++	loaded = true;
++out:
++	kfree(remap);
++	kfree(m3);
++	kfree(m1);
++	return loaded;
++}
++
++static int
++gp102_ram_init(struct nvkm_ram *base)
++{
++	struct gp102_ram *ram = gp102_ram(base);
++	int ret = gp100_ram_init(base);
++
++	if (ret)
++		return ret;
++
++	/* Defer PATRAM upload until an eligible MCLK transition is requested
++	 * so boot-clock, stock-firmware, and unsupported boards never touch
++	 * the FBPA training pattern RAM.
++	 */
++	ram->patram_loaded = false;
++	return 0;
++}
++
++static int
++gp102_ram_calc(struct nvkm_ram *ram, u32 freq)
++{
++	ram->freq = freq ?: 405000;
++	return 0;
++}
++
++static int
++gp102_ram_prog(struct nvkm_ram *base)
++{
++	struct gp102_ram *ram = gp102_ram(base);
++	struct nvkm_device *device = base->fb->subdev.device;
++	struct nvkm_pmu *pmu = device->pmu;
++
++	if (base->type != NVKM_RAM_TYPE_GDDR5X)
++		return -EOPNOTSUPP;
++	if (!gp102_pmu_is_alive(pmu))
++		return -ENODEV;
++	if (!gp102_pmu_mclk_supported(pmu, base->freq))
++		return -EOPNOTSUPP;
++	if (!ram->patram_loaded) {
++		ram->patram_loaded = gp102_ram_patram_init(base);
++		if (!ram->patram_loaded) {
++			nvkm_warn(&base->fb->subdev,
++				  "refusing GDDR5X MCLK reclock without M0209 PATRAM\n");
++			return -EOPNOTSUPP;
++		}
++	}
++
++	return gp102_pmu_mclk_set(pmu, base->freq);
++}
++
++static void
++gp102_ram_tidy(struct nvkm_ram *ram)
++{
++}
+ 
+ static const struct nvkm_ram_func
+ gp102_ram = {
+-	.init = gp100_ram_init,
++	.init = gp102_ram_init,
++	.calc = gp102_ram_calc,
++	.prog = gp102_ram_prog,
++	.tidy = gp102_ram_tidy,
+ };
+ 
+ int
+@@ -15,15 +144,21 @@ gp102_ram_new(struct nvkm_fb *fb, struct nvkm_ram **pram)
+ 	const u32 rsvd_head = ( 256 * 1024); /* vga memory */
+ 	const u32 rsvd_tail = (1024 * 1024); /* vbios etc */
+ 	u64 size = fb->func->vidmem.size(fb);
++	struct gp102_ram *ram;
+ 	int ret;
+ 
+-	ret = nvkm_ram_new_(&gp102_ram, fb, type, size, pram);
++	ram = kzalloc(sizeof(*ram), GFP_KERNEL);
++	if (!ram)
++		return -ENOMEM;
++	*pram = &ram->base;
++
++	ret = nvkm_ram_ctor(&gp102_ram, fb, type, size, &ram->base);
+ 	if (ret)
+ 		return ret;
+ 
+-	nvkm_mm_fini(&(*pram)->vram);
++	nvkm_mm_fini(&ram->base.vram);
+ 
+-	return nvkm_mm_init(&(*pram)->vram, NVKM_RAM_MM_NORMAL,
++	return nvkm_mm_init(&ram->base.vram, NVKM_RAM_MM_NORMAL,
+ 			    rsvd_head >> NVKM_RAM_MM_SHIFT,
+ 			    (size - rsvd_head - rsvd_tail) >> NVKM_RAM_MM_SHIFT,
+ 			    1);
+-- 
+2.47.3
+

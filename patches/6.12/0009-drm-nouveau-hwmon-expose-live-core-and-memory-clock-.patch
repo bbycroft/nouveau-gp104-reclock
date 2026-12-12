@@ -1,0 +1,200 @@
+From 01590c6842d334c16467e105b5cab308e3ffeba5 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:00:20 +1300
+Subject: [PATCH 09/41] drm/nouveau/hwmon: expose live core and memory clock
+ frequencies
+
+Expose read-only hwmon freq1_input/freq1_label ("core") and
+freq2_input/freq2_label ("memory") in 64-bit Hz via nvkm_clk_read(),
+hiding channels whose clock domain is absent or unreadable.
+
+Guard sysfs reads with pm_runtime_get_if_active() so polling hwmon never
+wakes a runtime-suspended GPU or races a concurrent suspend transition.
+---
+ nouveau_hwmon.c | 136 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 134 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.c b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+index a86d843..255863d 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.c
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+@@ -26,6 +26,7 @@
+ #include <linux/acpi.h>
+ #endif
+ #include <linux/power_supply.h>
++#include <linux/pm_runtime.h>
+ #include <linux/hwmon.h>
+ #include <linux/hwmon-sysfs.h>
+ 
+@@ -194,6 +195,134 @@ static SENSOR_DEVICE_ATTR(pwm1_max, 0644,
+ 			  nouveau_hwmon_get_pwm1_max,
+ 			  nouveau_hwmon_set_pwm1_max, 0);
+ 
++static enum nv_clk_src
++nouveau_hwmon_clk_src(struct nvkm_clk *clk, int channel)
++{
++	const struct nvkm_domain *dom;
++
++	if (!clk || !clk->domains)
++		return nv_clk_src_max;
++
++	if (channel == 0) {
++		for (dom = clk->domains; dom->name != nv_clk_src_max; dom++) {
++			if (dom->name == nv_clk_src_gpc)
++				return nv_clk_src_gpc;
++		}
++		for (dom = clk->domains; dom->name != nv_clk_src_max; dom++) {
++			if (dom->name == nv_clk_src_core)
++				return nv_clk_src_core;
++		}
++	} else if (channel == 1) {
++		for (dom = clk->domains; dom->name != nv_clk_src_max; dom++) {
++			if (dom->name == nv_clk_src_mem)
++				return nv_clk_src_mem;
++		}
++	}
++
++	return nv_clk_src_max;
++}
++
++/*
++ * Expose live graphics (freq1) and memory (freq2) clocks in Hz.
++ * On Pascal (gp104_clk_read), the AVFS GPC readout reports the SW_OVERRIDE
++ * divider when forced or the highest live NAFLL divider among active GPCs,
++ * and memory preserves Nouveau's MCLK convention (e.g. 5005 MHz at 10 Gbps).
++ */
++static ssize_t
++nouveau_hwmon_show_freq_input(struct device *d,
++			      struct device_attribute *a, char *buf)
++{
++	struct sensor_device_attribute *sattr = to_sensor_dev_attr(a);
++	struct drm_device *drm_dev = dev_get_drvdata(d);
++	struct nouveau_drm *drm = nouveau_drm(drm_dev);
++	struct nvkm_clk *clk = nvxx_clk(drm);
++	enum nv_clk_src src;
++	int rpm, ret;
++
++	rpm = pm_runtime_get_if_active(drm_dev->dev);
++	if (rpm == 0)
++		return -EINVAL;
++
++	if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON) {
++		ret = -EINVAL;
++		goto out_put;
++	}
++
++	src = nouveau_hwmon_clk_src(clk, sattr->index);
++	if (src == nv_clk_src_max) {
++		ret = -EOPNOTSUPP;
++		goto out_put;
++	}
++
++	ret = nvkm_clk_read(clk, src);
++
++out_put:
++	if (rpm > 0)
++		pm_runtime_put_autosuspend(drm_dev->dev);
++	if (ret < 0)
++		return ret;
++
++	return sysfs_emit(buf, "%llu\n", (u64)ret * 1000ULL);
++}
++
++static ssize_t
++nouveau_hwmon_show_freq_label(struct device *d,
++			      struct device_attribute *a, char *buf)
++{
++	struct sensor_device_attribute *sattr = to_sensor_dev_attr(a);
++
++	return sysfs_emit(buf, "%s\n", sattr->index == 0 ? "core" : "memory");
++}
++
++static SENSOR_DEVICE_ATTR(freq1_input, 0444,
++			  nouveau_hwmon_show_freq_input, NULL, 0);
++static SENSOR_DEVICE_ATTR(freq1_label, 0444,
++			  nouveau_hwmon_show_freq_label, NULL, 0);
++static SENSOR_DEVICE_ATTR(freq2_input, 0444,
++			  nouveau_hwmon_show_freq_input, NULL, 1);
++static SENSOR_DEVICE_ATTR(freq2_label, 0444,
++			  nouveau_hwmon_show_freq_label, NULL, 1);
++
++static struct attribute *clk_freq_sensor_attrs[] = {
++	&sensor_dev_attr_freq1_input.dev_attr.attr,
++	&sensor_dev_attr_freq1_label.dev_attr.attr,
++	&sensor_dev_attr_freq2_input.dev_attr.attr,
++	&sensor_dev_attr_freq2_label.dev_attr.attr,
++	NULL
++};
++
++static umode_t
++nouveau_hwmon_clk_freq_is_visible(struct kobject *kobj,
++				  struct attribute *attr, int index)
++{
++	struct device *dev = kobj_to_dev(kobj);
++	struct drm_device *drm_dev = dev_get_drvdata(dev);
++	struct nouveau_drm *drm = nouveau_drm(drm_dev);
++	struct nvkm_clk *clk = nvxx_clk(drm);
++	enum nv_clk_src src;
++	int chan;
++
++	if (attr == &sensor_dev_attr_freq1_input.dev_attr.attr ||
++	    attr == &sensor_dev_attr_freq1_label.dev_attr.attr)
++		chan = 0;
++	else if (attr == &sensor_dev_attr_freq2_input.dev_attr.attr ||
++		 attr == &sensor_dev_attr_freq2_label.dev_attr.attr)
++		chan = 1;
++	else
++		return 0;
++
++	src = nouveau_hwmon_clk_src(clk, chan);
++	if (src == nv_clk_src_max || nvkm_clk_read(clk, src) <= 0)
++		return 0;
++
++	return attr->mode;
++}
++
++static const struct attribute_group clk_freq_sensor_group = {
++	.attrs = clk_freq_sensor_attrs,
++	.is_visible = nouveau_hwmon_clk_freq_is_visible,
++};
++
+ static struct attribute *pwm_fan_sensor_attrs[] = {
+ 	&sensor_dev_attr_pwm1_min.dev_attr.attr,
+ 	&sensor_dev_attr_pwm1_max.dev_attr.attr,
+@@ -213,7 +342,7 @@ static const struct attribute_group temp1_auto_point_sensor_group = {
+ 	.attrs = temp1_auto_point_sensor_attrs,
+ };
+ 
+-#define N_ATTR_GROUPS   3
++#define N_ATTR_GROUPS   4
+ 
+ static const struct hwmon_channel_info * const nouveau_info[] = {
+ 	HWMON_CHANNEL_INFO(chip,
+@@ -688,13 +817,14 @@ nouveau_hwmon_init(struct drm_device *dev)
+ 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
+ 	struct nvkm_therm *therm = nvxx_therm(drm);
+ 	struct nvkm_volt *volt = nvxx_volt(drm);
++	struct nvkm_clk *clk = nvxx_clk(drm);
+ 	const struct attribute_group *special_groups[N_ATTR_GROUPS];
+ 	struct nouveau_hwmon *hwmon;
+ 	struct device *hwmon_dev;
+ 	int ret = 0;
+ 	int i = 0;
+ 
+-	if (!iccsense && !therm && !volt) {
++	if (!iccsense && !therm && !volt && !clk) {
+ 		NV_DEBUG(drm, "Skipping hwmon registration\n");
+ 		return 0;
+ 	}
+@@ -711,6 +841,8 @@ nouveau_hwmon_init(struct drm_device *dev)
+ 		    !nvkm_pmu_fan_controlled(therm->subdev.device))
+ 			special_groups[i++] = &pwm_fan_sensor_group;
+ 	}
++	if (clk && clk->domains)
++		special_groups[i++] = &clk_freq_sensor_group;
+ 
+ 	special_groups[i] = NULL;
+ 	hwmon_dev = hwmon_device_register_with_info(dev->dev, "nouveau", dev,
+-- 
+2.47.3
+

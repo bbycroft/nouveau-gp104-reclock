@@ -1,0 +1,217 @@
+From 55aac52185ac48d76af3564d8faed4166a78644e Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 16:17:49 +1300
+Subject: [PATCH 35/41] drm/nouveau/pmu/gp102: classify DVFS channels by
+ clock-normalized burst work
+
+Classify per-channel DVFS bursts using clock-normalized work (burst_us * avg_gpc_khz / 1e6) rather than raw wall-clock duration so light desktop compositor channels stay on the slow path at P8 (139 MHz) instead of triggering 607.5 MHz bounces, while heavy channels still take the fast-attack path.
+---
+ include/nvkm/subdev/pmu.h    |  1 +
+ nouveau_fence.c              | 71 ++++++++++++------------------------
+ nouveau_fence.h              |  5 +--
+ nvkm/subdev/pmu/gp102.h      |  4 +-
+ nvkm/subdev/pmu/gp102_dvfs.c | 20 ++++++++--
+ 5 files changed, 46 insertions(+), 55 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index c74592b..8b5c407 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -115,6 +115,7 @@ enum gp102_dvfs_attack_mode {
+ 	GP102_DVFS_ATTACK_CONFIRM_P0 = 3, /* internal Stage-2 escape to P0 */
+ };
+ 
++u32 gp102_pmu_dvfs_cur_gpc_khz(struct nvkm_pmu *pmu);
+ int gp102_pmu_dvfs_busy_inc(struct nvkm_pmu *pmu);
+ void gp102_pmu_dvfs_busy_begin(struct nvkm_pmu *pmu, u8 attack_mode, bool idle_edge);
+ void gp102_pmu_dvfs_busy_end(struct nvkm_pmu *pmu);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.c b/drivers/gpu/drm/nouveau/nouveau_fence.c
+index 022c33b..16aaf68 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.c
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.c
+@@ -74,32 +74,28 @@ nouveau_fence_acct_locked(struct nouveau_fence_chan *fctx)
+ 					drop = 1;
+ 			}
+ 			if (fctx->dvfs_busy) {
+-				u32 burst_us = (u32)min_t(u64, div_u64(fctx->dvfs_burst_ns, 1000), 100000U);
+-				s64 gap_ms = fctx->dvfs_last_burst_end ?
+-					     ktime_ms_delta(ktime_sub_ns(now, fctx->dvfs_burst_ns),
+-							    fctx->dvfs_last_burst_end) : -1;
+-
++				u32 burst_us = (u32)min_t(u64, div_u64(fctx->dvfs_burst_ns, 1000), 200000U);
++				u32 end_gpc = gp102_pmu_dvfs_cur_gpc_khz(fctx->dvfs_pmu);
++				u32 avg_gpc = (fctx->dvfs_burst_start_gpc_khz + end_gpc) / 2;
++				u32 work_us = (u32)min_t(u64,
++							 div_u64((u64)burst_us * avg_gpc, 1000000ULL),
++							 200000U);
++
++				/* Track clock-invariant burst work (1 GHz-equivalent us)
++				 * so a light desktop repaint at 139 MHz (~4 ms -> ~550 us)
++				 * is never confused with a heavy 3D frame at 1800 MHz.
++				 * Promote immediately on a genuinely heavy burst (>=3 ms
++				 * @ 1 GHz); decay smoothly back to the slow path otherwise.
++				 */
+ 				if (fctx->dvfs_burst_samples == 0)
+-					fctx->dvfs_ema_burst_us = burst_us;
++					fctx->dvfs_ema_work_us = work_us;
++				else if (work_us >= 3000)
++					fctx->dvfs_ema_work_us = max(fctx->dvfs_ema_work_us, work_us);
+ 				else
+-					fctx->dvfs_ema_burst_us = (fctx->dvfs_ema_burst_us * 3 + burst_us) / 4;
++					fctx->dvfs_ema_work_us = (fctx->dvfs_ema_work_us * 3 + work_us) / 4;
+ 				if (fctx->dvfs_burst_samples < 255)
+ 					fctx->dvfs_burst_samples++;
+ 
+-				/* Track per-channel cheap isolated repaints vs sustained/heavy work.
+-				 * A channel that has been quiet >= 10 s ages out its cheap-repaint
+-				 * history on emit; back-to-back heavy frames or genuinely long bursts
+-				 * (>= 25 ms) reset strikes immediately, while isolated periodic
+-				 * repaints (even ~15 ms at P8 405 MHz MCLK) accumulate strikes.
+-				 */
+-				if (burst_us >= 25000 || (gap_ms >= 0 && gap_ms < 100 && burst_us >= 6000)) {
+-					fctx->dvfs_cheap_strikes = 0;
+-				} else if (gap_ms >= 150 && burst_us < 25000) {
+-					if (fctx->dvfs_cheap_strikes < 4)
+-						fctx->dvfs_cheap_strikes++;
+-				}
+-
+-				fctx->dvfs_last_burst_end = now;
+ 				fctx->dvfs_burst_ns = 0;
+ 				fctx->dvfs_busy = false;
+ 				gp102_pmu_dvfs_busy_end(fctx->dvfs_pmu);
+@@ -351,38 +347,19 @@ nouveau_fence_emit(struct nouveau_fence *fence)
+ 
+ 		if (fctx->dvfs_pmu && fctx->engine == NOUVEAU_FDINFO_ENGINE_GFX &&
+ 		    !list_empty(&fctx->pending) && !fctx->dvfs_busy) {
+-			ktime_t now = ktime_get();
+-			s64 gap_ms = fctx->dvfs_last_burst_end ?
+-				     ktime_ms_delta(now, fctx->dvfs_last_burst_end) : -1;
+-			bool parked_wake = gap_ms >= 10000;
+-
+-			/* Age out cheap-repaint history after a >= 10 s quiet spell so
+-			 * a parked context (e.g. WebGL) explicitly earns a direct P0
+-			 * probe on its next substantial burst regardless of prior EMA.
+-			 */
+-			if (parked_wake)
+-				fctx->dvfs_cheap_strikes = 0;
+-
+ 			fctx->dvfs_busy = true;
+ 			fctx->dvfs_burst_ns = 0;
++			fctx->dvfs_burst_start_gpc_khz =
++				gp102_pmu_dvfs_cur_gpc_khz(fctx->dvfs_pmu);
+ 			busy_edge = true;
+ 			idle_edge = gp102_pmu_dvfs_busy_inc(fctx->dvfs_pmu) == 0;
+-			if (parked_wake) {
++			if (fctx->dvfs_burst_samples < 2 ||
++			    fctx->dvfs_ema_work_us >= 3000)
+ 				attack_mode = GP102_DVFS_ATTACK_DIRECT_P0;
+-			} else if (fctx->dvfs_cheap_strikes >= 2) {
+-				/* A recurring isolated repaint can saturate P8 for
+-				 * 4 ms. Let the normal poll handle it. Re-enable the
+-				 * early probe as soon as frames arrive back to back.
+-				 */
+-				if (gap_ms < 150 && (fctx->dvfs_burst_samples < 4 ||
+-						     fctx->dvfs_ema_burst_us >= 3000))
+-					attack_mode = GP102_DVFS_ATTACK_GPC_FIRST;
+-			} else if (fctx->dvfs_burst_samples < 4 ||
+-				   fctx->dvfs_ema_burst_us >= 8000) {
+-				attack_mode = GP102_DVFS_ATTACK_DIRECT_P0;
+-			} else if (fctx->dvfs_ema_burst_us >= 3000) {
++			else if (fctx->dvfs_ema_work_us >= 1500)
+ 				attack_mode = GP102_DVFS_ATTACK_GPC_FIRST;
+-			}
++			else
++				attack_mode = GP102_DVFS_ATTACK_NONE;
+ 		}
+ 
+ 		spin_unlock_irq(&fctx->lock);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.h b/drivers/gpu/drm/nouveau/nouveau_fence.h
+index 2a969ae..4ae5426 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.h
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.h
+@@ -53,11 +53,10 @@ struct nouveau_fence_chan {
+ 	struct nvkm_pmu *dvfs_pmu;
+ 	enum nouveau_fdinfo_engine engine;
+ 	ktime_t active_since;
+-	ktime_t dvfs_last_burst_end;
+ 	u64 dvfs_burst_ns;
+-	u32 dvfs_ema_burst_us;
++	u32 dvfs_burst_start_gpc_khz;
++	u32 dvfs_ema_work_us; /* clock-normalized burst work (1 GHz-equiv us) */
+ 	u8 dvfs_burst_samples;
+-	u8 dvfs_cheap_strikes;
+ 	bool active_notify;
+ 	bool dvfs_ctx_counted;
+ 	bool dvfs_busy;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index 7b339fb..68a33b7 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -38,10 +38,10 @@
+ #define GP102_DVFS_FB_SLOT              1
+ #define GP102_DVFS_CLK_SLOT             7
+ #define GP102_DVFS_POLL_MS              33
+-#define GP102_DVFS_ATTACK_NS            (4ULL * NSEC_PER_MSEC)
++#define GP102_DVFS_ATTACK_NS            (8ULL * NSEC_PER_MSEC)
+ #define GP102_DVFS_CONFIRM_NS           (16ULL * NSEC_PER_MSEC)
+ #define GP102_DVFS_CONFIRM_BACKOFF_MS   15000
+-#define GP102_DVFS_ATTACK_MIN_TICKS     1800000ULL /* ~3.3 ms @ 540 MHz */
++#define GP102_DVFS_ATTACK_MIN_TICKS     3600000ULL /* ~6.7 ms @ 540 MHz */
+ #define GP102_DVFS_ATTACK_COOLDOWN_NS   (20ULL * NSEC_PER_MSEC)
+ #define GP102_DVFS_TARGET_UTIL          62
+ #define GP102_DVFS_DB_HI                75
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
+index 94788b9..d453cce 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
+@@ -233,7 +233,7 @@ gp102_pmu_dvfs_attack_cb(struct hrtimer *timer)
+ 	if (!READ_ONCE(pmu->dvfs_inited) || READ_ONCE(pmu->stopping) || !clk)
+ 		return HRTIMER_NORESTART;
+ 
+-	/* Zero-MMIO hardirq check: if a GFX/compute fence submitted >=4 ms ago
++	/* Zero-MMIO hardirq check: if a GFX/compute fence submitted >=8 ms ago
+ 	 * is still unsignaled on the GPU, wake dvfs_work immediately.
+ 	 */
+ 	if (atomic_read(&pmu->gfx_pending_chans) > 0 &&
+@@ -289,6 +289,20 @@ gp102_pmu_dvfs_kick(struct nvkm_pmu *base)
+ 	}
+ }
+ 
++u32
++gp102_pmu_dvfs_cur_gpc_khz(struct nvkm_pmu *base)
++{
++	struct gp102_pmu *pmu;
++	u32 khz;
++
++	if (!base || (base->func != &gp102_pmu_func && base->func != &gp102_pmu_nofw_func))
++		return GP102_DVFS_P8_MIN_KHZ;
++
++	pmu = gp102_pmu(base);
++	khz = READ_ONCE(pmu->cur_gpc_khz);
++	return khz ?: (pmu->p8_gpc_min_khz ?: GP102_DVFS_P8_MIN_KHZ);
++}
++
+ int
+ gp102_pmu_dvfs_busy_inc(struct nvkm_pmu *base)
+ {
+@@ -477,7 +491,7 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 
+ 	cur = clamp(clk->pstate, 0, clk->state_nr - 1);
+ 
+-	/* Fast-attack path: 4 ms after an idle->busy GFX fence submission, if
++	/* Fast-attack path: 8 ms after an idle->busy GFX fence submission, if
+ 	 * the fence is still unsignaled and the GPU is pinned busy over the
+ 	 * micro-window, jump straight to P0 / max boost (or GPC-first probe)
+ 	 * inside Frame 0.
+@@ -631,7 +645,7 @@ gp102_pmu_dvfs_work(struct work_struct *work)
+ 		}
+ 	}
+ 
+-	from_idle = !pmu->dvfs_avg_load;
++	from_idle = pmu->dvfs_avg_load <= 10;
+ 	avg_load = (pmu->dvfs_avg_load + util) / 2;
+ 	pmu->dvfs_avg_load = avg_load;
+ 
+-- 
+2.47.3
+

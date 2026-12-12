@@ -1,0 +1,261 @@
+From e31b702f692bc46815d5a31d8a343e5081bc847e Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:00:20 +1300
+Subject: [PATCH 11/41] drm/nouveau/drm: expose per-client pending channel
+ diagnostics in fdinfo
+
+Track per-client wall-clock pending fence spans across userspace GFX,
+copy, and video decoder channels in nouveau_fence_chan, and report them
+as driver-specific nouveau-channel-pending-{gfx,copy,dec,enc} lines in
+nouveau_drm_show_fdinfo() (since host fence-pending spans include
+scheduling and multi-channel overlap rather than hardware engine time).
+
+Recheck fence completion after arming event notifications and linking a
+new fence in nouveau_fence_emit() so fast submissions that complete
+before event arming cannot stay pending across idle.
+---
+ nouveau_abi16.c | 18 ++++++++++++++
+ nouveau_drm.c   | 22 +++++++++++++++++
+ nouveau_drv.h   | 10 ++++++++
+ nouveau_fence.c | 63 +++++++++++++++++++++++++++++++++++++++++++++----
+ nouveau_fence.h |  6 +++++
+ 5 files changed, 114 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index aa4e46b..7a449f5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -410,6 +410,24 @@ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
+ 	if (ret)
+ 		goto done;
+ 
++	if (chan->chan->fence) {
++		struct nouveau_fence_chan *fctx = chan->chan->fence;
++
++		switch (engine) {
++		case NV_DEVICE_HOST_RUNLIST_ENGINES_CE:
++			fctx->engine = NOUVEAU_FDINFO_ENGINE_COPY;
++			break;
++		case NV_DEVICE_HOST_RUNLIST_ENGINES_MSPDEC:
++		case NV_DEVICE_HOST_RUNLIST_ENGINES_MSPPP:
++		case NV_DEVICE_HOST_RUNLIST_ENGINES_MSVLD:
++			fctx->engine = NOUVEAU_FDINFO_ENGINE_DEC;
++			break;
++		default:
++			fctx->engine = NOUVEAU_FDINFO_ENGINE_GFX;
++			break;
++		}
++	}
++
+ 	/* If we're not using the VM_BIND uAPI, we don't need a scheduler.
+ 	 *
+ 	 * The client lock is already acquired by nouveau_abi16_get().
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index ceca512..df29423 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -1374,6 +1374,28 @@ nouveau_drm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
+ 				       "vram");
+ 	drm_print_memory_stats(p, &stats[1], DRM_GEM_OBJECT_RESIDENT, "gtt");
+ 	drm_print_memory_stats(p, &stats[2], DRM_GEM_OBJECT_RESIDENT, "memory");
++
++	/* Per-channel pending fence spans include scheduling/worker overlap
++	 * across concurrent channels; keep as driver-specific diagnostics
++	 * rather than standard drm-engine-* execution time.
++	 */
++	{
++		static const char * const eng_names[NOUVEAU_FDINFO_ENGINE_COUNT] = {
++			[NOUVEAU_FDINFO_ENGINE_GFX]  = "gfx",
++			[NOUVEAU_FDINFO_ENGINE_COPY] = "copy",
++			[NOUVEAU_FDINFO_ENGINE_DEC]  = "dec",
++			[NOUVEAU_FDINFO_ENGINE_ENC]  = "enc",
++		};
++		int i;
++
++		for (i = 0; i < NOUVEAU_FDINFO_ENGINE_COUNT; i++) {
++			u64 ns = (u64)atomic64_read(&cli->engine_ns[i]);
++
++			if (i <= NOUVEAU_FDINFO_ENGINE_COPY || ns > 0)
++				drm_printf(p, "nouveau-channel-pending-%s:\t%llu ns\n",
++					   eng_names[i], ns);
++		}
++	}
+ }
+ #endif
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 685d6ca..c5a9012 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -61,6 +61,14 @@
+ struct nouveau_channel;
+ struct platform_device;
+ 
++enum nouveau_fdinfo_engine {
++	NOUVEAU_FDINFO_ENGINE_GFX = 0,
++	NOUVEAU_FDINFO_ENGINE_COPY,
++	NOUVEAU_FDINFO_ENGINE_DEC,
++	NOUVEAU_FDINFO_ENGINE_ENC,
++	NOUVEAU_FDINFO_ENGINE_COUNT,
++};
++
+ #include "nouveau_fence.h"
+ #include "nouveau_bios.h"
+ #include "nouveau_sched.h"
+@@ -110,6 +118,8 @@ struct nouveau_cli {
+ 	struct work_struct work;
+ 	struct list_head worker;
+ 	struct mutex lock;
++
++	atomic64_t engine_ns[NOUVEAU_FDINFO_ENGINE_COUNT];
+ };
+ 
+ struct nouveau_cli_work {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.c b/drivers/gpu/drm/nouveau/nouveau_fence.c
+index 17df6c3..c9884d3 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.c
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.c
+@@ -50,9 +50,37 @@ nouveau_fctx(struct nouveau_fence *fence)
+ 	return container_of(fence->base.lock, struct nouveau_fence_chan, lock);
+ }
+ 
++static int
++nouveau_fence_acct_locked(struct nouveau_fence_chan *fctx)
++{
++	int drop = 0;
++
++	if (fctx->cli && fctx->active_since) {
++		ktime_t now = ktime_get();
++		s64 dt = ktime_to_ns(ktime_sub(now, fctx->active_since));
++
++		if (dt > 0)
++			atomic64_add(dt, &fctx->cli->engine_ns[fctx->engine]);
++
++		if (list_empty(&fctx->pending)) {
++			fctx->active_since = 0;
++			if (fctx->active_notify) {
++				fctx->active_notify = false;
++				if (!--fctx->notify_ref)
++					drop = 1;
++			}
++		} else {
++			fctx->active_since = now;
++		}
++	}
++
++	return drop;
++}
++
+ static int
+ nouveau_fence_signal(struct nouveau_fence *fence)
+ {
++	struct nouveau_fence_chan *fctx = nouveau_fctx(fence);
+ 	int drop = 0;
+ 
+ 	dma_fence_signal_locked(&fence->base);
+@@ -60,12 +88,12 @@ nouveau_fence_signal(struct nouveau_fence *fence)
+ 	rcu_assign_pointer(fence->channel, NULL);
+ 
+ 	if (test_bit(DMA_FENCE_FLAG_USER_BITS, &fence->base.flags)) {
+-		struct nouveau_fence_chan *fctx = nouveau_fctx(fence);
+-
+ 		if (!--fctx->notify_ref)
+ 			drop = 1;
+ 	}
+ 
++	drop |= nouveau_fence_acct_locked(fctx);
++
+ 	dma_fence_put(&fence->base);
+ 	return drop;
+ }
+@@ -105,6 +133,7 @@ nouveau_fence_context_del(struct nouveau_fence_chan *fctx)
+ {
+ 	disable_work_sync(&fctx->uevent_work);
+ 	nouveau_fence_context_kill(fctx, 0);
++	fctx->cli = NULL;
+ 	nvif_event_dtor(&fctx->event);
+ 	fctx->dead = 1;
+ 
+@@ -196,12 +225,15 @@ nouveau_fence_context_new(struct nouveau_channel *chan, struct nouveau_fence_cha
+ 	spin_lock_init(&fctx->lock);
+ 	fctx->context = drm->runl[chan->runlist].context_base + chan->chid;
+ 
+-	if (chan == drm->cechan)
++	if (chan == drm->cechan) {
+ 		strscpy(fctx->name, "copy engine channel");
+-	else if (chan == drm->channel)
++	} else if (chan == drm->channel) {
+ 		strscpy(fctx->name, "generic kernel channel");
+-	else
++	} else {
+ 		strscpy(fctx->name, cli->name);
++		fctx->cli = cli;
++		fctx->engine = NOUVEAU_FDINFO_ENGINE_GFX;
++	}
+ 
+ 	kref_init(&fctx->fence_ref);
+ 	if (!priv->uevent)
+@@ -249,7 +281,24 @@ nouveau_fence_emit(struct nouveau_fence *fence)
+ 		if (nouveau_fence_update(chan, fctx))
+ 			nvif_event_block(&fctx->event);
+ 
++		if (fctx->cli && list_empty(&fctx->pending)) {
++			fctx->active_since = ktime_get();
++			if (priv->uevent && !fctx->active_notify) {
++				fctx->active_notify = true;
++				if (!fctx->notify_ref++)
++					nvif_event_allow(&fctx->event);
++			}
++		}
++
+ 		list_add_tail(&fence->head, &fctx->pending);
++
++		/* Recheck after arming notifications and inserting the new
++		 * fence so a fast submission that already completed cannot
++		 * miss its interrupt and stay pending across idle.
++		 */
++		if (fctx->cli && nouveau_fence_update(chan, fctx))
++			nvif_event_block(&fctx->event);
++
+ 		spin_unlock_irq(&fctx->lock);
+ 	}
+ 
+@@ -504,7 +553,11 @@ static bool nouveau_fence_no_signaling(struct dma_fence *f)
+ 	 * just not right away.
+ 	 */
+ 	if (nouveau_fence_is_signaled(f)) {
++		struct nouveau_fence_chan *fctx = nouveau_fctx(fence);
++
+ 		list_del(&fence->head);
++		if (nouveau_fence_acct_locked(fctx))
++			nvif_event_block(&fctx->event);
+ 
+ 		dma_fence_put(&fence->base);
+ 		return false;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_fence.h b/drivers/gpu/drm/nouveau/nouveau_fence.h
+index 8bc065a..534d209 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.h
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.h
+@@ -7,6 +7,7 @@
+ 
+ struct nouveau_drm;
+ struct nouveau_bo;
++struct nouveau_cli;
+ 
+ struct nouveau_fence {
+ 	struct dma_fence base;
+@@ -47,6 +48,11 @@ struct nouveau_fence_chan {
+ 	struct work_struct uevent_work;
+ 	struct nvif_event event;
+ 	int notify_ref, dead, killed;
++
++	struct nouveau_cli *cli;
++	enum nouveau_fdinfo_engine engine;
++	ktime_t active_since;
++	bool active_notify;
+ };
+ 
+ struct nouveau_fence_priv {
+-- 
+2.47.3
+

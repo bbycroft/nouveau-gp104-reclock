@@ -1,0 +1,154 @@
+From 32ee6799845dccec67027d70922adc45f9936ec4 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:00:20 +1300
+Subject: [PATCH 10/41] drm/nouveau/drm: expose per-client memory residency via
+ fdinfo
+
+Wire drm_show_fdinfo and nouveau_drm_show_fdinfo so /proc/<pid>/fdinfo/<fd>
+reports standard DRM memory stats (drm-{total,shared,active,resident}-vram,
+gtt, and memory) for open Nouveau DRM clients.
+
+Snapshot GEM handle references in bounded 64-object batches under
+file->table_lock and inspect dma_resv state outside the spinlock so large
+handle tables do not stall concurrent GEM handle lookups.
+---
+ nouveau_drm.c | 101 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 101 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 904e236..ceca512 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -36,7 +36,9 @@
+ #include <drm/drm_fbdev_ttm.h>
+ #include <drm/drm_gem_ttm_helper.h>
+ #include <drm/drm_ioctl.h>
++#include <drm/drm_print.h>
+ #include <drm/drm_vblank.h>
++#include <drm/ttm/ttm_tt.h>
+ 
+ #include <core/gpuobj.h>
+ #include <core/option.h>
+@@ -1282,6 +1284,99 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_PROC_FS
++static void
++nouveau_fdinfo_bo_stats(struct nouveau_bo *nvbo,
++			struct drm_memory_stats stats[3])
++{
++	struct ttm_resource *res = nvbo->bo.resource;
++	u64 sz = nvbo->bo.base.size;
++	bool resident = false;
++	int idx;
++
++	if (res && res->mem_type == TTM_PL_VRAM) {
++		idx = 0;
++		resident = true;
++	} else if (res && res->mem_type == TTM_PL_TT) {
++		idx = 1;
++		resident = true;
++	} else {
++		idx = 2;
++		resident = nvbo->bo.ttm && ttm_tt_is_populated(nvbo->bo.ttm);
++	}
++
++	if (drm_gem_object_is_shared_for_memory_stats(&nvbo->bo.base))
++		stats[idx].shared += sz;
++	else
++		stats[idx].private += sz;
++
++	if (resident)
++		stats[idx].resident += sz;
++
++	if (!dma_resv_test_signaled(nvbo->bo.base.resv,
++				    dma_resv_usage_rw(true)))
++		stats[idx].active += sz;
++}
++
++static void
++nouveau_drm_show_fdinfo(struct drm_printer *p, struct drm_file *file)
++{
++	struct nouveau_cli *cli = nouveau_cli(file);
++	struct nouveau_drm *drm = cli ? cli->drm : NULL;
++	struct drm_memory_stats stats[3] = {};
++	struct drm_gem_object *batch[64];
++	int id = 0;
++
++	if (!drm)
++		return;
++
++	/* Grab GEM object references in bounded batches under table_lock so
++	 * large handle tables do not stall concurrent handle lookups while
++	 * inspecting reservations and fences.
++	 */
++	for (;;) {
++		struct drm_gem_object *obj;
++		unsigned int n = 0, i;
++		bool done = false;
++
++		spin_lock(&file->table_lock);
++		while (n < ARRAY_SIZE(batch)) {
++			obj = idr_get_next(&file->object_idr, &id);
++			if (!obj) {
++				done = true;
++				break;
++			}
++			drm_gem_object_get(obj);
++			batch[n++] = obj;
++			if (id == INT_MAX) {
++				done = true;
++				break;
++			}
++			id++;
++		}
++		spin_unlock(&file->table_lock);
++
++		for (i = 0; i < n; i++) {
++			struct nouveau_bo *nvbo = nouveau_gem_object(batch[i]);
++
++			dma_resv_lock(batch[i]->resv, NULL);
++			nouveau_fdinfo_bo_stats(nvbo, stats);
++			dma_resv_unlock(batch[i]->resv);
++			drm_gem_object_put(batch[i]);
++		}
++
++		if (done)
++			break;
++	}
++
++	if (drm->gem.vram_available)
++		drm_print_memory_stats(p, &stats[0], DRM_GEM_OBJECT_RESIDENT,
++				       "vram");
++	drm_print_memory_stats(p, &stats[1], DRM_GEM_OBJECT_RESIDENT, "gtt");
++	drm_print_memory_stats(p, &stats[2], DRM_GEM_OBJECT_RESIDENT, "memory");
++}
++#endif
++
+ static const struct file_operations
+ nouveau_driver_fops = {
+ 	.owner = THIS_MODULE,
+@@ -1296,6 +1391,9 @@ nouveau_driver_fops = {
+ #endif
+ 	.llseek = noop_llseek,
+ 	.fop_flags = FOP_UNSIGNED_OFFSET,
++#ifdef CONFIG_PROC_FS
++	.show_fdinfo = drm_show_fdinfo,
++#endif
+ };
+ 
+ static struct drm_driver
+@@ -1307,6 +1405,9 @@ driver_stub = {
+ 			   DRIVER_RENDER,
+ 	.open = nouveau_drm_open,
+ 	.postclose = nouveau_drm_postclose,
++#ifdef CONFIG_PROC_FS
++	.show_fdinfo = nouveau_drm_show_fdinfo,
++#endif
+ 
+ #if defined(CONFIG_DEBUG_FS)
+ 	.debugfs_init = nouveau_drm_debugfs_init,
+-- 
+2.47.3
+

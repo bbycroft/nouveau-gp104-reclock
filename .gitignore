@@ -1,0 +1,22 @@
+# Build directories and compiled kernel objects
+/build/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.symvers
+*.order
+.*.cmd
+
+# Extracted proprietary firmware binaries (never commit)
+*.bin
+*.run
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Compiled tools and local capture bundles
+/tools/pmu-sampler
+pascal-bundle-*.tar.gz

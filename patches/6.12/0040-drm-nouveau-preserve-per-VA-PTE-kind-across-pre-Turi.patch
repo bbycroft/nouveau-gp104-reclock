@@ -1,0 +1,673 @@
+From 833eaadf15c0ddc00e33bdc7f931da2ad53bcdd1 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sun, 13 Dec 2026 10:18:37 +1300
+Subject: [PATCH 40/41] drm/nouveau: preserve per-VA PTE kind across pre-Turing
+ VRAM<->TT moves
+
+Pre-Turing (Fermi..Volta) VM_BIND BOs have bo->kind == 0 while individual VAs carry a non-zero PTE kind (e.g. 0xfe GENERIC_16BX2) whose MMU/L2 swizzle differs between VRAM and host/GART apertures. Map temporary copy VMAs with the VA kind on both VRAM and TT sides (handling both full-BO uniform mappings and multi-VA sub-allocated slabs, deduplicating identical aliases and rejecting conflicting overlapping kinds). Pre-allocate fences before queuing DMA, check fence wait results, retain temporary VMAs if DMA completion is unconfirmed, disallow incompatible CPU memcpy fallback when layout conversion or in-flight DMA is involved, and unmap/invalidate + propagate errors if nouveau_uvmm_bo_map_all() fails.
+---
+ nouveau_bo.c     | 339 ++++++++++++++++++++++++++++++++++++++++++++---
+ nouveau_bo.h     |   2 +
+ nouveau_boa0b5.c |  25 ++--
+ nouveau_mem.c    |  17 ++-
+ nouveau_mem.h    |   2 +
+ nouveau_uvmm.c   |  23 +++-
+ nouveau_uvmm.h   |   2 +-
+ 7 files changed, 374 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 6006c6d..f57f679 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -824,13 +824,94 @@ nouveau_bo_evict_flags(struct ttm_buffer_object *bo, struct ttm_placement *pl)
+ 	*pl = nvbo->placement;
+ }
+ 
++static bool
++nouveau_bo_uvmm_kind_classify(struct nouveau_drm *drm,
++			      struct ttm_buffer_object *bo,
++			      struct ttm_resource *new_reg,
++			      u8 *uniform_kind, bool *need_subranges)
++{
++	struct nouveau_bo *nvbo = nouveau_bo(bo);
++	struct drm_gem_object *obj = &bo->base;
++	struct drm_gpuvm_bo *vm_bo;
++	struct drm_gpuva *va;
++	u8 found_kind = 0;
++	unsigned int nz_vas = 0;
++	bool full_cover = false;
++
++	*uniform_kind = 0;
++	*need_subranges = false;
++
++	/* Pre-Turing VM_BIND BOs have bo->kind == 0 while individual VAs
++	 * carry a non-zero PTE kind (e.g. 0xfe GENERIC_16BX2) whose hardware
++	 * swizzle differs between VRAM and host/GART apertures.
++	 */
++	if (bo->destroy != nouveau_bo_del_ttm || nvbo->kind != 0)
++		return false;
++	if (drm->client.device.info.family < NV_DEVICE_INFO_V0_FERMI ||
++	    drm->client.device.info.family >= NV_DEVICE_INFO_V0_TURING)
++		return false;
++	if (drm->ttm.move != nve0_bo_move_copy)
++		return false;
++	if (!bo->resource || !new_reg)
++		return false;
++	if (!((bo->resource->mem_type == TTM_PL_VRAM &&
++	       new_reg->mem_type == TTM_PL_TT) ||
++	      (bo->resource->mem_type == TTM_PL_TT &&
++	       new_reg->mem_type == TTM_PL_VRAM)))
++		return false;
++
++	dma_resv_assert_held(obj->resv);
++
++	drm_gem_for_each_gpuvm_bo(vm_bo, obj) {
++		drm_gpuvm_bo_for_each_va(va, vm_bo) {
++			struct nouveau_uvma *uvma = uvma_from_va(va);
++			u8 k = uvma->kind;
++
++			if (!k || k >= drm->client.mmu.kind_nr)
++				continue;
++			k = drm->client.mmu.kind[k];
++			if (!k || k == drm->client.mmu.kind_inv)
++				continue;
++			if (!va->va.range ||
++			    va->gem.offset + va->va.range > bo->base.size)
++				continue;
++
++			nz_vas++;
++			if (nz_vas == 1 && va->gem.offset == 0 &&
++			    va->va.range == bo->base.size) {
++				found_kind = k;
++				full_cover = true;
++			} else if (full_cover && va->gem.offset == 0 &&
++				   va->va.range == bo->base.size &&
++				   k == found_kind) {
++				/* Duplicate identical full-BO mapping */
++			} else {
++				full_cover = false;
++			}
++		}
++	}
++
++	if (!nz_vas)
++		return false;
++
++	if (full_cover) {
++		*uniform_kind = found_kind;
++		return true;
++	}
++
++	*need_subranges = true;
++	return true;
++}
++
+ static int
+ nouveau_bo_move_prep(struct nouveau_drm *drm, struct ttm_buffer_object *bo,
+-		     struct ttm_resource *reg)
++		     struct ttm_resource *reg, u8 va_kind)
+ {
+ 	struct nouveau_mem *old_mem = nouveau_mem(bo->resource);
+ 	struct nouveau_mem *new_mem = nouveau_mem(reg);
+ 	struct nvif_vmm *vmm = &drm->client.vmm.vmm;
++	u8 old_k = va_kind ? va_kind : old_mem->kind;
++	u8 new_k = va_kind ? va_kind : new_mem->kind;
+ 	int ret;
+ 
+ 	ret = nvif_vmm_get(vmm, LAZY, false, old_mem->mem.page, 0,
+@@ -843,11 +924,13 @@ nouveau_bo_move_prep(struct nouveau_drm *drm, struct ttm_buffer_object *bo,
+ 	if (ret)
+ 		goto done;
+ 
+-	ret = nouveau_mem_map(old_mem, vmm, &old_mem->vma[0]);
++	ret = nouveau_mem_map_range(old_mem, vmm, &old_mem->vma[0],
++				    0, old_mem->mem.size, old_k);
+ 	if (ret)
+ 		goto done;
+ 
+-	ret = nouveau_mem_map(new_mem, vmm, &old_mem->vma[1]);
++	ret = nouveau_mem_map_range(new_mem, vmm, &old_mem->vma[1],
++				    0, new_mem->mem.size, new_k);
+ done:
+ 	if (ret) {
+ 		nvif_vmm_put(vmm, &old_mem->vma[1]);
+@@ -856,23 +939,203 @@ done:
+ 	return ret;
+ }
+ 
++static int
++nouveau_bo_move_uvmm_subranges(struct nouveau_drm *drm,
++			       struct nouveau_channel *chan,
++			       struct ttm_buffer_object *bo,
++			       struct ttm_resource *new_reg)
++{
++	struct nouveau_mem *old_mem = nouveau_mem(bo->resource);
++	struct nouveau_mem *new_mem = nouveau_mem(new_reg);
++	struct nvif_vmm *vmm = &drm->client.vmm.vmm;
++	struct drm_gem_object *obj = &bo->base;
++	struct drm_gpuvm_bo *vm_bo, *prev_vm_bo;
++	struct drm_gpuva *va, *prev_va;
++	int ret = 0;
++
++	/* First pass: reject conflicting overlapping non-zero kinds before
++	 * queuing any subrange DMA.
++	 */
++	drm_gem_for_each_gpuvm_bo(vm_bo, obj) {
++		drm_gpuvm_bo_for_each_va(va, vm_bo) {
++			struct nouveau_uvma *uvma = uvma_from_va(va);
++			u8 k = uvma->kind;
++			u64 off = va->gem.offset;
++			u64 len = va->va.range;
++
++			if (!k || k >= drm->client.mmu.kind_nr)
++				continue;
++			k = drm->client.mmu.kind[k];
++			if (!k || k == drm->client.mmu.kind_inv)
++				continue;
++			if (!len || (off & (PAGE_SIZE - 1)) ||
++			    (len & (PAGE_SIZE - 1)) ||
++			    off + len > bo->base.size)
++				continue;
++
++			drm_gem_for_each_gpuvm_bo(prev_vm_bo, obj) {
++				drm_gpuvm_bo_for_each_va(prev_va, prev_vm_bo) {
++					struct nouveau_uvma *puvma = uvma_from_va(prev_va);
++					u8 pk = puvma->kind;
++					u64 poff = prev_va->gem.offset;
++					u64 plen = prev_va->va.range;
++
++					if (prev_va == va)
++						break;
++					if (!pk || pk >= drm->client.mmu.kind_nr)
++						continue;
++					pk = drm->client.mmu.kind[pk];
++					if (!pk || pk == drm->client.mmu.kind_inv)
++						continue;
++					if (!plen || poff + plen > bo->base.size)
++						continue;
++					if (off < poff + plen && poff < off + len &&
++					    pk != k) {
++						pr_warn_ratelimited("nouveau: conflicting aliased VA kinds (0x%02x vs 0x%02x) during BO move\n",
++								    pk, k);
++						return -EINVAL;
++					}
++				}
++				if (prev_vm_bo == vm_bo)
++					break;
++			}
++		}
++	}
++
++	drm_gem_for_each_gpuvm_bo(vm_bo, obj) {
++		drm_gpuvm_bo_for_each_va(va, vm_bo) {
++			struct nouveau_uvma *uvma = uvma_from_va(va);
++			struct nvif_vma src_vma = {}, dst_vma = {};
++			struct nouveau_fence *fence = NULL;
++			bool dup = false;
++			u8 k = uvma->kind;
++			u64 off = va->gem.offset;
++			u64 len = va->va.range;
++
++			if (!k || k >= drm->client.mmu.kind_nr)
++				continue;
++			k = drm->client.mmu.kind[k];
++			if (!k || k == drm->client.mmu.kind_inv)
++				continue;
++			if (!len || (off & (PAGE_SIZE - 1)) ||
++			    (len & (PAGE_SIZE - 1)) ||
++			    off + len > bo->base.size)
++				continue;
++
++			/* Deduplicate identical aliases already copied. */
++			drm_gem_for_each_gpuvm_bo(prev_vm_bo, obj) {
++				drm_gpuvm_bo_for_each_va(prev_va, prev_vm_bo) {
++					struct nouveau_uvma *puvma = uvma_from_va(prev_va);
++					u8 pk = puvma->kind;
++
++					if (prev_va == va)
++						break;
++					if (!pk || pk >= drm->client.mmu.kind_nr)
++						continue;
++					pk = drm->client.mmu.kind[pk];
++					if (prev_va->gem.offset == off &&
++					    prev_va->va.range == len &&
++					    pk == k) {
++						dup = true;
++						break;
++					}
++				}
++				if (dup || prev_vm_bo == vm_bo)
++					break;
++			}
++			if (dup)
++				continue;
++
++			/* Pre-allocate fence before queuing DMA so emit cannot
++			 * fail due to allocation after copy submission.
++			 */
++			ret = nouveau_fence_create(&fence, chan);
++			if (ret)
++				return ret;
++
++			ret = nvif_vmm_get(vmm, LAZY, false, old_mem->mem.page,
++					   0, len, &src_vma);
++			if (ret) {
++				kfree(fence);
++				return ret;
++			}
++
++			ret = nvif_vmm_get(vmm, LAZY, false, new_mem->mem.page,
++					   0, len, &dst_vma);
++			if (ret) {
++				nvif_vmm_put(vmm, &src_vma);
++				kfree(fence);
++				return ret;
++			}
++
++			ret = nouveau_mem_map_range(old_mem, vmm, &src_vma,
++						    off, len, k);
++			if (!ret)
++				ret = nouveau_mem_map_range(new_mem, vmm, &dst_vma,
++							    off, len, k);
++			if (!ret)
++				ret = nve0_bo_move_copy_addr(chan, src_vma.addr,
++							     dst_vma.addr, len);
++			if (ret) {
++				/* DMA was not queued; safe to release VMAs. */
++				nvif_vmm_put(vmm, &dst_vma);
++				nvif_vmm_put(vmm, &src_vma);
++				kfree(fence);
++				return ret;
++			}
++
++			/* DMA is now queued on chan. Do not release temporary
++			 * VMAs until hardware completion is confirmed.
++			 */
++			ret = nouveau_fence_emit(fence);
++			if (ret) {
++				kfree(fence);
++				pr_err_ratelimited("nouveau: subrange move fence emit failed (%d); retaining temp VMAs\n",
++						   ret);
++				return ret;
++			}
++
++			ret = nouveau_fence_wait(fence, false, false);
++			nouveau_fence_unref(&fence);
++			if (ret) {
++				pr_err_ratelimited("nouveau: subrange move fence wait failed (%d); retaining temp VMAs\n",
++						   ret);
++				return ret;
++			}
++
++			nvif_vmm_put(vmm, &dst_vma);
++			nvif_vmm_put(vmm, &src_vma);
++		}
++	}
++
++	return 0;
++}
++
+ static int
+ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 		     struct ttm_operation_ctx *ctx,
+-		     struct ttm_resource *new_reg)
++		     struct ttm_resource *new_reg,
++		     bool *no_cpu_fallback)
+ {
+ 	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+ 	struct nouveau_channel *chan = drm->ttm.chan;
+ 	struct nouveau_cli *cli = chan->cli;
+-	struct nouveau_fence *fence;
++	struct nouveau_fence *fence = NULL;
++	u8 uniform_kind = 0;
++	bool need_subranges = false;
+ 	int ret;
+ 
++	nouveau_bo_uvmm_kind_classify(drm, bo, new_reg,
++				      &uniform_kind, &need_subranges);
++	if (uniform_kind || need_subranges)
++		*no_cpu_fallback = true;
++
+ 	/* create temporary vmas for the transfer and attach them to the
+ 	 * old nvkm_mem node, these will get cleaned up after ttm has
+ 	 * destroyed the ttm_resource
+ 	 */
+ 	if (drm->client.device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
+-		ret = nouveau_bo_move_prep(drm, bo, new_reg);
++		ret = nouveau_bo_move_prep(drm, bo, new_reg, uniform_kind);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -886,13 +1149,32 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	if (ret)
+ 		goto out_unlock;
+ 
+-	ret = drm->ttm.move(chan, bo, bo->resource, new_reg);
++	/* Pre-allocate final fence before queuing DMA. */
++	ret = nouveau_fence_create(&fence, chan);
+ 	if (ret)
+ 		goto out_unlock;
+ 
+-	ret = nouveau_fence_new(&fence, chan);
+-	if (ret)
++	ret = drm->ttm.move(chan, bo, bo->resource, new_reg);
++	if (ret) {
++		kfree(fence);
+ 		goto out_unlock;
++	}
++	*no_cpu_fallback = true;
++
++	if (need_subranges) {
++		ret = nouveau_bo_move_uvmm_subranges(drm, chan, bo, new_reg);
++		if (ret) {
++			kfree(fence);
++			goto out_unlock;
++		}
++	}
++
++	ret = nouveau_fence_emit(fence);
++	if (ret) {
++		kfree(fence);
++		pr_err_ratelimited("nouveau: BO move fence emit failed (%d)\n", ret);
++		goto out_unlock;
++	}
+ 
+ 	/* TODO: figure out a better solution here
+ 	 *
+@@ -902,7 +1184,13 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	 * Without this the operation can timeout and we'll fallback to a
+ 	 * software copy, which might take several minutes to finish.
+ 	 */
+-	nouveau_fence_wait(fence, false, false);
++	ret = nouveau_fence_wait(fence, false, false);
++	if (ret) {
++		nouveau_fence_unref(&fence);
++		pr_err_ratelimited("nouveau: BO move fence wait failed (%d)\n", ret);
++		goto out_unlock;
++	}
++
+ 	ret = ttm_bo_move_accel_cleanup(bo, &fence->base, evict, false,
+ 					new_reg);
+ 	nouveau_fence_unref(&fence);
+@@ -984,17 +1272,18 @@ nouveau_bo_move_init(struct nouveau_drm *drm)
+ 	NV_INFO(drm, "MM: using %s for buffer copies\n", name);
+ }
+ 
+-static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
+-				 struct ttm_resource *new_reg)
++static int nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
++				struct ttm_resource *new_reg)
+ {
+ 	struct nouveau_mem *mem = new_reg ? nouveau_mem(new_reg) : NULL;
+ 	struct nouveau_bo *nvbo = nouveau_bo(bo);
+ 	struct nouveau_vma *vma;
+ 	long ret;
++	int err = 0;
+ 
+ 	/* ttm can now (stupidly) pass the driver bos it didn't create... */
+ 	if (bo->destroy != nouveau_bo_del_ttm)
+-		return;
++		return 0;
+ 
+ 	nouveau_bo_del_io_reserve_lru(bo);
+ 
+@@ -1003,7 +1292,7 @@ static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
+ 		list_for_each_entry(vma, &nvbo->vma_list, head) {
+ 			nouveau_vma_map(vma, mem);
+ 		}
+-		nouveau_uvmm_bo_map_all(nvbo, mem);
++		err = nouveau_uvmm_bo_map_all(nvbo, mem);
+ 	} else {
+ 		list_for_each_entry(vma, &nvbo->vma_list, head) {
+ 			ret = dma_resv_wait_timeout(bo->base.resv,
+@@ -1015,9 +1304,10 @@ static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
+ 		nouveau_uvmm_bo_unmap_all(nvbo);
+ 	}
+ 
+-	if (new_reg)
++	if (new_reg && !err)
+ 		nvbo->offset = (new_reg->start << PAGE_SHIFT);
+ 
++	return err;
+ }
+ 
+ static int
+@@ -1072,6 +1362,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	struct drm_gem_object *obj = &bo->base;
+ 	struct ttm_resource *old_reg = bo->resource;
+ 	struct nouveau_drm_tile *new_tile = NULL;
++	bool no_cpu_fallback = false;
+ 	int ret = 0;
+ 
+ 	if (new_reg->mem_type == TTM_PL_TT) {
+@@ -1081,7 +1372,9 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	}
+ 
+ 	drm_gpuvm_bo_gem_evict(obj, evict);
+-	nouveau_bo_move_ntfy(bo, new_reg);
++	ret = nouveau_bo_move_ntfy(bo, new_reg);
++	if (ret)
++		goto out_ntfy;
+ 	ret = ttm_bo_wait_ctx(bo, ctx);
+ 	if (ret)
+ 		goto out_ntfy;
+@@ -1126,11 +1419,19 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 			return -EMULTIHOP;
+ 		}
+ 		ret = nouveau_bo_move_m2mf(bo, evict, ctx,
+-					   new_reg);
+-	} else
++					   new_reg, &no_cpu_fallback);
++	} else {
++		u8 uniform_kind = 0;
++		bool need_subranges = false;
++
++		if (nouveau_bo_uvmm_kind_classify(drm, bo, new_reg,
++						  &uniform_kind,
++						  &need_subranges))
++			no_cpu_fallback = true;
+ 		ret = -ENODEV;
++	}
+ 
+-	if (ret) {
++	if (ret && !no_cpu_fallback) {
+ 		/* Fallback to software copy. */
+ 		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+index 596a63a..51aa7dd 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -122,6 +122,8 @@ int nvc0_bo_move_copy(struct nouveau_channel *, struct ttm_buffer_object *,
+ 		      struct ttm_resource *, struct ttm_resource *);
+ 
+ int nve0_bo_move_init(struct nouveau_channel *, u32);
++int nve0_bo_move_copy_addr(struct nouveau_channel *, u64 src_addr,
++			   u64 dst_addr, u64 size);
+ int nve0_bo_move_copy(struct nouveau_channel *, struct ttm_buffer_object *,
+ 		      struct ttm_resource *, struct ttm_resource *);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_boa0b5.c b/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
+index dff2ae0..a5d7bf9 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
++++ b/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
+@@ -35,10 +35,9 @@
+ #include <nvhw/class/cla0b5.h>
+ 
+ int
+-nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
+-		  struct ttm_resource *old_reg, struct ttm_resource *new_reg)
++nve0_bo_move_copy_addr(struct nouveau_channel *chan, u64 src_addr,
++		       u64 dst_addr, u64 size)
+ {
+-	struct nouveau_mem *mem = nouveau_mem(old_reg);
+ 	struct nvif_push *push = &chan->chan.push;
+ 	int ret;
+ 
+@@ -47,18 +46,18 @@ nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
+ 		return ret;
+ 
+ 	PUSH_MTHD(push, NVA0B5, OFFSET_IN_UPPER,
+-		  NVVAL(NVA0B5, OFFSET_IN_UPPER, UPPER, upper_32_bits(mem->vma[0].addr)),
++		  NVVAL(NVA0B5, OFFSET_IN_UPPER, UPPER, upper_32_bits(src_addr)),
+ 
+-				OFFSET_IN_LOWER, lower_32_bits(mem->vma[0].addr),
++				OFFSET_IN_LOWER, lower_32_bits(src_addr),
+ 
+ 				OFFSET_OUT_UPPER,
+-		  NVVAL(NVA0B5, OFFSET_OUT_UPPER, UPPER, upper_32_bits(mem->vma[1].addr)),
++		  NVVAL(NVA0B5, OFFSET_OUT_UPPER, UPPER, upper_32_bits(dst_addr)),
+ 
+-				OFFSET_OUT_LOWER, lower_32_bits(mem->vma[1].addr),
++				OFFSET_OUT_LOWER, lower_32_bits(dst_addr),
+ 				PITCH_IN, PAGE_SIZE,
+ 				PITCH_OUT, PAGE_SIZE,
+ 				LINE_LENGTH_IN, PAGE_SIZE,
+-				LINE_COUNT, PFN_UP(new_reg->size));
++				LINE_COUNT, PFN_UP(size));
+ 
+ 	PUSH_IMMD(push, NVA0B5, LAUNCH_DMA,
+ 		  NVDEF(NVA0B5, LAUNCH_DMA, DATA_TRANSFER_TYPE, NON_PIPELINED) |
+@@ -75,6 +74,16 @@ nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
+ 	return 0;
+ }
+ 
++int
++nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
++		  struct ttm_resource *old_reg, struct ttm_resource *new_reg)
++{
++	struct nouveau_mem *mem = nouveau_mem(old_reg);
++
++	return nve0_bo_move_copy_addr(chan, mem->vma[0].addr,
++				      mem->vma[1].addr, new_reg->size);
++}
++
+ int
+ nve0_bo_move_init(struct nouveau_channel *chan, u32 handle)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_mem.c b/drivers/gpu/drm/nouveau/nouveau_mem.c
+index fac92fd..87d11ff 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.c
+@@ -34,8 +34,8 @@
+ #include <nvif/if900d.h>
+ 
+ int
+-nouveau_mem_map(struct nouveau_mem *mem,
+-		struct nvif_vmm *vmm, struct nvif_vma *vma)
++nouveau_mem_map_range(struct nouveau_mem *mem, struct nvif_vmm *vmm,
++		      struct nvif_vma *vma, u64 offset, u64 size, u8 kind)
+ {
+ 	union {
+ 		struct nv50_vmm_map_v0 nv50;
+@@ -50,7 +50,7 @@ nouveau_mem_map(struct nouveau_mem *mem,
+ 		args.nv50.version = 0;
+ 		args.nv50.ro = 0;
+ 		args.nv50.priv = 0;
+-		args.nv50.kind = mem->kind;
++		args.nv50.kind = kind;
+ 		args.nv50.comp = mem->comp;
+ 		argc = sizeof(args.nv50);
+ 		break;
+@@ -64,7 +64,7 @@ nouveau_mem_map(struct nouveau_mem *mem,
+ 			args.gf100.vol = 1;
+ 		args.gf100.ro = 0;
+ 		args.gf100.priv = 0;
+-		args.gf100.kind = mem->kind;
++		args.gf100.kind = kind;
+ 		argc = sizeof(args.gf100);
+ 		break;
+ 	default:
+@@ -72,7 +72,14 @@ nouveau_mem_map(struct nouveau_mem *mem,
+ 		return -ENOSYS;
+ 	}
+ 
+-	return nvif_vmm_map(vmm, vma->addr, mem->mem.size, &args, argc, &mem->mem, 0);
++	return nvif_vmm_map(vmm, vma->addr, size, &args, argc, &mem->mem, offset);
++}
++
++int
++nouveau_mem_map(struct nouveau_mem *mem,
++		struct nvif_vmm *vmm, struct nvif_vma *vma)
++{
++	return nouveau_mem_map_range(mem, vmm, vma, 0, mem->mem.size, mem->kind);
+ }
+ 
+ void
+diff --git a/drivers/gpu/drm/nouveau/nouveau_mem.h b/drivers/gpu/drm/nouveau/nouveau_mem.h
+index a070ee0..a58cfcb 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.h
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.h
+@@ -35,6 +35,8 @@ int nouveau_mem_vram(struct ttm_resource *, bool contig, u8 page);
+ int nouveau_mem_host(struct ttm_resource *, struct ttm_tt *);
+ void nouveau_mem_fini(struct nouveau_mem *);
+ int nouveau_mem_map(struct nouveau_mem *, struct nvif_vmm *, struct nvif_vma *);
++int nouveau_mem_map_range(struct nouveau_mem *, struct nvif_vmm *,
++			  struct nvif_vma *, u64 offset, u64 size, u8 kind);
+ int
+ nouveau_mem_map_fixed(struct nouveau_mem *mem,
+ 		      struct nvif_vmm *vmm,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index 690375f..7689ff9 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -1765,23 +1765,40 @@ out_free_args:
+ 	return ret;
+ }
+ 
+-void
++int
+ nouveau_uvmm_bo_map_all(struct nouveau_bo *nvbo, struct nouveau_mem *mem)
+ {
+ 	struct drm_gem_object *obj = &nvbo->bo.base;
+ 	struct drm_gpuvm_bo *vm_bo;
+ 	struct drm_gpuva *va;
++	int ret = 0;
+ 
+ 	dma_resv_assert_held(obj->resv);
+ 
+ 	drm_gem_for_each_gpuvm_bo(vm_bo, obj) {
+ 		drm_gpuvm_bo_for_each_va(va, vm_bo) {
+ 			struct nouveau_uvma *uvma = uvma_from_va(va);
++			int err;
+ 
+-			nouveau_uvma_map(uvma, mem);
+-			drm_gpuva_invalidate(va, false);
++			err = nouveau_uvma_map(uvma, mem);
++			if (err) {
++				/* Do not leave a previously valid VA pointing
++				 * at stale backing memory on remap failure.
++				 */
++				nouveau_uvma_unmap(uvma);
++				drm_gpuva_invalidate(va, true);
++				if (!ret)
++					ret = err;
++				pr_err_ratelimited("nouveau: uvmm remap failed (off=0x%llx len=0x%llx kind=0x%02x): %d\n",
++						   va->gem.offset, va->va.range,
++						   uvma->kind, err);
++			} else {
++				drm_gpuva_invalidate(va, false);
++			}
+ 		}
+ 	}
++
++	return ret;
+ }
+ 
+ void
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.h b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+index 9d3c348..394913f 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.h
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.h
+@@ -76,7 +76,7 @@ struct nouveau_uvmm_bind_job_args {
+ 
+ void nouveau_uvmm_fini(struct nouveau_uvmm *uvmm);
+ 
+-void nouveau_uvmm_bo_map_all(struct nouveau_bo *nvbov, struct nouveau_mem *mem);
++int nouveau_uvmm_bo_map_all(struct nouveau_bo *nvbov, struct nouveau_mem *mem);
+ void nouveau_uvmm_bo_unmap_all(struct nouveau_bo *nvbo);
+ 
+ int nouveau_uvmm_ioctl_vm_init(struct drm_device *dev, void *data,
+-- 
+2.47.3
+

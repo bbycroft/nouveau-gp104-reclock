@@ -1,0 +1,130 @@
+From c854000ba406741e87f76c9d5a6110a0037f6d5f Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 16:27:43 +1300
+Subject: [PATCH 36/41] drm/nouveau/therm/gp100: expose 1/32 C millidegree
+ precision via hwmon temp1_input
+
+Add gp100_temp_get_mc() reading the fractional 1/32 C bits of NV_THERM_TEMP_SENSOR_TSENSE and wire it through nvkm_therm_temp_get_mc() so hwmon temp1_input reports millidegree resolution matching the PMU fan policy sensor.
+---
+ include/nvkm/subdev/therm.h |  1 +
+ nouveau_hwmon.c             | 11 ++++++++---
+ nvkm/subdev/therm/base.c    | 14 ++++++++++++++
+ nvkm/subdev/therm/gp100.c   | 20 ++++++++++++++++++++
+ nvkm/subdev/therm/priv.h    |  1 +
+ 5 files changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/therm.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/therm.h
+index bd04f49..4a1ef85 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/therm.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/therm.h
+@@ -100,6 +100,7 @@ struct nvkm_therm {
+ };
+ 
+ int nvkm_therm_temp_get(struct nvkm_therm *);
++int nvkm_therm_temp_get_mc(struct nvkm_therm *, int *mc);
+ int nvkm_therm_fan_sense(struct nvkm_therm *);
+ int nvkm_therm_cstate(struct nvkm_therm *, int, int);
+ void nvkm_therm_clkgate_init(struct nvkm_therm *,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.c b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+index 018c926..fa0d75c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.c
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+@@ -527,12 +527,17 @@ nouveau_temp_read(struct device *dev, u32 attr, int channel, long *val)
+ 		return -EOPNOTSUPP;
+ 
+ 	switch (attr) {
+-	case hwmon_temp_input:
++	case hwmon_temp_input: {
++		int mc;
++
+ 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
+ 			return -EINVAL;
+-		ret = nvkm_therm_temp_get(therm);
+-		*val = ret < 0 ? ret : (ret * 1000);
++		ret = nvkm_therm_temp_get_mc(therm, &mc);
++		if (ret < 0)
++			return ret;
++		*val = mc;
+ 		break;
++	}
+ 	case hwmon_temp_max:
+ 		*val = therm->attr_get(therm, NVKM_THERM_ATTR_THRS_DOWN_CLK)
+ 					* 1000;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/base.c
+index 81a7de0..3c2ae14 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/base.c
+@@ -34,6 +34,20 @@ nvkm_therm_temp_get(struct nvkm_therm *therm)
+ 	return -ENODEV;
+ }
+ 
++int
++nvkm_therm_temp_get_mc(struct nvkm_therm *therm, int *mc)
++{
++	int ret;
++
++	if (therm->func->temp_get_mc)
++		return therm->func->temp_get_mc(therm, mc);
++	ret = nvkm_therm_temp_get(therm);
++	if (ret < 0)
++		return ret;
++	*mc = ret * 1000;
++	return 0;
++}
++
+ static int
+ nvkm_therm_update_trip(struct nvkm_therm *therm)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
+index 152741b..53c8bcd 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
+@@ -31,6 +31,25 @@
+ 
+ #include <subdev/gsp.h>
+ 
++static int
++gp100_temp_get_mc(struct nvkm_therm *therm, int *mc)
++{
++	struct nvkm_device *device = therm->subdev.device;
++	struct nvkm_subdev *subdev = &therm->subdev;
++	u32 tsensor = nvkm_rd32(device, 0x020460);
++
++	/* device SHADOWed */
++	if (tsensor & 0x40000000)
++		nvkm_trace(subdev, "reading temperature from SHADOWed sensor\n");
++
++	/* device valid: SFXP11.5 in bits [16:3] (1/32 C = 31.25 mC LSB) */
++	if (!(tsensor & 0x20000000))
++		return -ENODEV;
++
++	*mc = (sign_extend32((tsensor >> 3) & 0x3fff, 13) * 1000) >> 5;
++	return 0;
++}
++
+ static int
+ gp100_temp_get(struct nvkm_therm *therm)
+ {
+@@ -253,6 +272,7 @@ gp100_therm = {
+ 	.pwm_set = gp100_fan_pwm_set,
+ 	.fan_mode = gp100_fan_mode,
+ 	.temp_get = gp100_temp_get,
++	.temp_get_mc = gp100_temp_get_mc,
+ 	.fan_sense = gp100_therm_fan_sense,
+ 	.program_alarms = gp100_therm_program_alarms,
+ 	.clkgate_init = gf100_clkgate_init,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/priv.h b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/priv.h
+index b6a3771..f6bae0b 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/priv.h
+@@ -93,6 +93,7 @@ struct nvkm_therm_func {
+ 	int (*pwm_clock)(struct nvkm_therm *, int line);
+ 
+ 	int (*temp_get)(struct nvkm_therm *);
++	int (*temp_get_mc)(struct nvkm_therm *, int *mc);
+ 
+ 	int (*fan_sense)(struct nvkm_therm *);
+ 
+-- 
+2.47.3
+

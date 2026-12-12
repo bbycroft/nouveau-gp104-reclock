@@ -1,0 +1,321 @@
+From d7b822e4da44cd90b5e1d20d21439e1ff6137cac Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sun, 13 Dec 2026 10:40:06 +1300
+Subject: [PATCH 41/41] drm/nouveau: lazily restore system-sleep evicted
+ dual-domain BOs to VRAM
+
+During system suspend, ttm_resource_manager_evict_all() moves VRAM BOs to GART (TTM_PL_TT). On resume, UVMM validation calls nouveau_bo_placement_set(nvbo, nvbo->valid_domains, 0), which TTM treats as already satisfied by GART for dual-domain VRAM|GART BOs, leaving them in GART indefinitely. Check and unwind on ttm_resource_manager_evict_all() failure, mark eligible dual-domain BOs (excluding runtime PM, ordinary pressure, pinned, imported, and single-domain BOs) under their reservation lock during system-sleep eviction, and track per-cycle resume completion in a 64-cycle valid_gen_mask so arbitrary consecutive aborts expire while back-to-back successful sleeps preserve eligible marks. On first post-resume UVMM validation (EXEC or VM_BIND), request VRAM with GART fallback once and consume the mark on any completed attempt. Enabled by default; disable with nouveau.resume_vram_restore=0.
+---
+ nouveau_bo.c   | 145 +++++++++++++++++++++++++++++++++++++++++++++++++
+ nouveau_bo.h   |   5 ++
+ nouveau_drm.c  |  15 ++++-
+ nouveau_drv.h  |  19 +++++++
+ nouveau_uvmm.c |   6 +-
+ 5 files changed, 185 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index f57f679..c6809dc 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -1351,6 +1351,147 @@ nouveau_bo_vm_cleanup(struct ttm_buffer_object *bo,
+ 	*old_tile = new_tile;
+ }
+ 
++void
++nouveau_vram_restore_begin_evict(struct nouveau_drm *drm, bool runtime)
++{
++	unsigned long flags;
++
++	if (runtime)
++		return;
++
++	spin_lock_irqsave(&drm->vram_restore.lock, flags);
++	drm->vram_restore.suspend_gen++;
++	drm->vram_restore.valid_gen_mask <<= 1;
++	drm->vram_restore.in_sys_evict = true;
++	spin_unlock_irqrestore(&drm->vram_restore.lock, flags);
++}
++
++void
++nouveau_vram_restore_end_evict(struct nouveau_drm *drm, bool runtime)
++{
++	unsigned long flags;
++
++	if (runtime)
++		return;
++
++	spin_lock_irqsave(&drm->vram_restore.lock, flags);
++	drm->vram_restore.in_sys_evict = false;
++	spin_unlock_irqrestore(&drm->vram_restore.lock, flags);
++}
++
++void
++nouveau_vram_restore_suspend_abort(struct nouveau_drm *drm, bool runtime)
++{
++	unsigned long flags;
++
++	if (runtime)
++		return;
++
++	spin_lock_irqsave(&drm->vram_restore.lock, flags);
++	drm->vram_restore.in_sys_evict = false;
++	drm->vram_restore.valid_gen_mask &= ~BIT_ULL(0);
++	spin_unlock_irqrestore(&drm->vram_restore.lock, flags);
++}
++
++void
++nouveau_vram_restore_resume(struct nouveau_drm *drm, bool runtime, int ret)
++{
++	unsigned long flags;
++
++	if (runtime)
++		return;
++
++	spin_lock_irqsave(&drm->vram_restore.lock, flags);
++	if (!ret)
++		drm->vram_restore.valid_gen_mask |= BIT_ULL(0);
++	else
++		drm->vram_restore.valid_gen_mask &= ~BIT_ULL(0);
++	spin_unlock_irqrestore(&drm->vram_restore.lock, flags);
++}
++
++static void
++nouveau_vram_restore_mark_evicted(struct nouveau_drm *drm,
++				  struct ttm_buffer_object *bo,
++				  u8 old_type, u8 new_type)
++{
++	struct nouveau_bo *nvbo;
++	unsigned long flags;
++	bool dual_domain;
++
++	if (old_type != TTM_PL_VRAM || new_type != TTM_PL_TT)
++		return;
++	if (bo->destroy != nouveau_bo_del_ttm || bo->pin_count ||
++	    bo->base.import_attach)
++		return;
++	if (!READ_ONCE(drm->vram_restore.in_sys_evict))
++		return;
++
++	nvbo = nouveau_bo(bo);
++	dual_domain = (nvbo->valid_domains &
++		       (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)) ==
++		      (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART);
++	if (!dual_domain)
++		return;
++
++	spin_lock_irqsave(&drm->vram_restore.lock, flags);
++	if (drm->vram_restore.in_sys_evict)
++		nvbo->restore_vram_gen = drm->vram_restore.suspend_gen;
++	spin_unlock_irqrestore(&drm->vram_restore.lock, flags);
++}
++
++int
++nouveau_bo_validate_for_uvmm(struct nouveau_bo *nvbo)
++{
++	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
++	u8 cur_type = nvbo->bo.resource ? nvbo->bo.resource->mem_type : 0xff;
++	bool dual_domain = (nvbo->valid_domains &
++			    (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)) ==
++			   (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART);
++	bool try_restore = false;
++	int ret;
++
++	dma_resv_assert_held(nvbo->bo.base.resv);
++
++	if (nvbo->restore_vram_gen) {
++		unsigned long flags;
++		u32 cur_gen, age;
++		u64 mask;
++		bool in_evict;
++
++		spin_lock_irqsave(&drm->vram_restore.lock, flags);
++		cur_gen = drm->vram_restore.suspend_gen;
++		mask = drm->vram_restore.valid_gen_mask;
++		in_evict = drm->vram_restore.in_sys_evict;
++		spin_unlock_irqrestore(&drm->vram_restore.lock, flags);
++
++		age = cur_gen - nvbo->restore_vram_gen;
++		if (!in_evict) {
++			if (age >= 64 || !(mask & BIT_ULL(age))) {
++				/* Stale or aborted cycle mark. */
++				nvbo->restore_vram_gen = 0;
++			} else if (READ_ONCE(drm->vram_restore.enabled) &&
++				   cur_type == TTM_PL_TT &&
++				   dual_domain &&
++				   !nvbo->bo.pin_count &&
++				   !nvbo->bo.base.import_attach) {
++				try_restore = true;
++			}
++		}
++	}
++
++	if (try_restore)
++		nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_VRAM,
++					 NOUVEAU_GEM_DOMAIN_GART);
++	else
++		nouveau_bo_placement_set(nvbo, nvbo->valid_domains, 0);
++
++	ret = nouveau_bo_validate(nvbo, true, false);
++	if (try_restore && ret != -ERESTARTSYS && ret != -EINTR)
++		nvbo->restore_vram_gen = 0;
++
++	return ret;
++}
++
+ static int
+ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 		struct ttm_operation_ctx *ctx,
+@@ -1362,6 +1503,8 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	struct drm_gem_object *obj = &bo->base;
+ 	struct ttm_resource *old_reg = bo->resource;
+ 	struct nouveau_drm_tile *new_tile = NULL;
++	u8 old_type = old_reg ? old_reg->mem_type : 0xff;
++	u8 new_type = new_reg ? new_reg->mem_type : 0xff;
+ 	bool no_cpu_fallback = false;
+ 	int ret = 0;
+ 
+@@ -1447,6 +1590,8 @@ out_ntfy:
+ 	if (ret) {
+ 		nouveau_bo_move_ntfy(bo, bo->resource);
+ 		drm_gpuvm_bo_gem_evict(obj, !evict);
++	} else {
++		nouveau_vram_restore_mark_evicted(drm, bo, old_type, new_type);
+ 	}
+ 	return ret;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+index 51aa7dd..72338e9 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -45,6 +45,11 @@ struct nouveau_bo {
+ 	unsigned mode;
+ 
+ 	struct nouveau_drm_tile *tile;
++
++	/* System-suspend generation in which this dual-domain BO was evicted
++	 * from VRAM to GART, consumed on first post-resume UVMM validation.
++	 */
++	u32 restore_vram_gen;
+ };
+ 
+ static inline struct nouveau_bo *
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 1a2841a..c24be69 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -112,6 +112,10 @@ MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1
+ static int nouveau_runtime_pm = -1;
+ module_param_named(runpm, nouveau_runtime_pm, int, 0400);
+ 
++MODULE_PARM_DESC(resume_vram_restore, "lazily restore system-sleep evicted dual-domain BOs to VRAM (default 1)");
++static bool nouveau_resume_vram_restore = true;
++module_param_named(resume_vram_restore, nouveau_resume_vram_restore, bool, 0400);
++
+ static struct drm_driver driver_stub;
+ static struct drm_driver driver_pci;
+ static struct drm_driver driver_platform;
+@@ -654,6 +658,8 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
+ 	INIT_LIST_HEAD(&drm->clients);
+ 	mutex_init(&drm->clients_lock);
+ 	spin_lock_init(&drm->tile.lock);
++	spin_lock_init(&drm->vram_restore.lock);
++	drm->vram_restore.enabled = nouveau_resume_vram_restore;
+ 
+ 	/* workaround an odd issue on nvc1 by disabling the device's
+ 	 * nosnoop capability.  hopefully won't cause issues until a
+@@ -973,7 +979,11 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ 	NV_DEBUG(drm, "evicting buffers...\n");
+ 
+ 	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
+-	ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
++	nouveau_vram_restore_begin_evict(drm, runtime);
++	ret = ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
++	nouveau_vram_restore_end_evict(drm, runtime);
++	if (ret)
++		goto fail_display;
+ 
+ 	NV_DEBUG(drm, "waiting for kernel channels to go idle...\n");
+ 	if (drm->cechan) {
+@@ -1008,6 +1018,7 @@ fail_client:
+ 		nouveau_fence(drm)->resume(drm);
+ 
+ fail_display:
++	nouveau_vram_restore_suspend_abort(drm, runtime);
+ 	if (dev->mode_config.num_crtc) {
+ 		NV_DEBUG(drm, "resuming display...\n");
+ 		nouveau_display_resume(dev, runtime);
+@@ -1025,6 +1036,7 @@ nouveau_do_resume(struct nouveau_drm *drm, bool runtime)
+ 	ret = nvif_client_resume(&drm->_client);
+ 	if (ret) {
+ 		NV_ERROR(drm, "Client resume failed with error: %d\n", ret);
++		nouveau_vram_restore_resume(drm, runtime, ret);
+ 		return ret;
+ 	}
+ 
+@@ -1042,6 +1054,7 @@ nouveau_do_resume(struct nouveau_drm *drm, bool runtime)
+ 	nouveau_led_resume(dev);
+ 	nouveau_dmem_resume(drm);
+ 	nouveau_svm_resume(drm);
++	nouveau_vram_restore_resume(drm, runtime, 0);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 8e8f741..2d0295f 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -318,8 +318,27 @@ struct nouveau_drm {
+ 		struct mutex lock;
+ 		bool component_registered;
+ 	} audio;
++
++	/* One-shot lazy post-resume VRAM restoration for system-sleep evicted
++	 * dual-domain BOs. valid_gen_mask bit N tracks whether cycle
++	 * (suspend_gen - N) completed resume cleanly (0 = aborted/in-progress).
++	 */
++	struct {
++		spinlock_t lock;
++		bool enabled;
++		bool in_sys_evict;
++		u32 suspend_gen;
++		u64 valid_gen_mask;
++	} vram_restore;
+ };
+ 
++struct nouveau_bo;
++void nouveau_vram_restore_begin_evict(struct nouveau_drm *drm, bool runtime);
++void nouveau_vram_restore_end_evict(struct nouveau_drm *drm, bool runtime);
++void nouveau_vram_restore_suspend_abort(struct nouveau_drm *drm, bool runtime);
++void nouveau_vram_restore_resume(struct nouveau_drm *drm, bool runtime, int ret);
++int nouveau_bo_validate_for_uvmm(struct nouveau_bo *nvbo);
++
+ static inline struct nouveau_drm *
+ nouveau_drm(struct drm_device *dev)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_uvmm.c b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+index 7689ff9..727ae3b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -1187,8 +1187,7 @@ bind_lock_validate(struct nouveau_job *job, struct drm_exec *exec,
+ 			      (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)))
+ 				return -EINVAL;
+ 
+-			nouveau_bo_placement_set(nvbo, nvbo->valid_domains, 0);
+-			ret = nouveau_bo_validate(nvbo, true, false);
++			ret = nouveau_bo_validate_for_uvmm(nvbo);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -1833,8 +1832,7 @@ nouveau_uvmm_bo_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
+ {
+ 	struct nouveau_bo *nvbo = nouveau_gem_object(vm_bo->obj);
+ 
+-	nouveau_bo_placement_set(nvbo, nvbo->valid_domains, 0);
+-	return nouveau_bo_validate(nvbo, true, false);
++	return nouveau_bo_validate_for_uvmm(nvbo);
+ }
+ 
+ static const struct drm_gpuvm_ops gpuvm_ops = {
+-- 
+2.47.3
+

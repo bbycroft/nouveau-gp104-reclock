@@ -1,0 +1,614 @@
+From 52e96b2d2239a23f83461b574d9c98a6020140d1 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:59 +1300
+Subject: [PATCH 26/41] drm/nouveau/pmu/gp102: expose hwmon power1_cap and
+ closed-loop PERF DOMGRP TDP throttling
+
+Expose hwmon power1_cap (0644), power1_cap_min (0444), and
+power1_cap_max (0444) backed by VBIOS TOTAL_GPU and matching DOMGRP
+PMGR PWR_POLICY entries in the R580 PMU SuperSurface (updating Unit 0x18
+classId 0x29 live with status verification and rollback on error).
+
+Demultiplex asynchronous PMU_UNIT_PERF (0x13) DOMGRP limit events from
+FBQ MSGQ into gp102_pmu_tdp_work(), applying closed-loop GPCCLK clamping
+(floored to NAFLL NDIV <= cap) and dynamic VFE NVVDD adjustment under
+pmu->gpc_lock with periodic 2 s thermal VFE refresh and active clamp
+duration/count tracking.
+---
+ include/nvkm/subdev/pmu.h     |   2 +
+ nouveau_hwmon.c               |  61 +++++++++++++-
+ nvkm/subdev/pmu/gp102.c       |  58 ++++++++++++-
+ nvkm/subdev/pmu/gp102.h       |  20 ++++-
+ nvkm/subdev/pmu/gp102_clk.c   | 140 +++++++++++++++++++++++++++++++
+ nvkm/subdev/pmu/gp102_power.c | 151 ++++++++++++++++++++++++++++++++++
+ 6 files changed, 428 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index f6531f2..f6321b5 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -67,6 +67,8 @@ u32 gp102_pmu_max_gpc_khz(struct nvkm_pmu *pmu);
+ bool gp102_pmu_mclk_supported(struct nvkm_pmu *pmu, u32 khz);
+ int gp102_pmu_mclk_set(struct nvkm_pmu *pmu, u32 khz);
+ int gp102_pmu_gpc_set(struct nvkm_pmu *pmu, u32 khz);
++int gp102_pmu_power_cap_get(struct nvkm_pmu *pmu, u32 *cur_mw, u32 *min_mw, u32 *max_mw);
++int gp102_pmu_power_cap_set(struct nvkm_pmu *pmu, u32 cap_mw);
+ int gp102_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gp10b_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_hwmon.c b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+index 09e990c..018c926 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.c
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+@@ -361,7 +361,8 @@ static const struct hwmon_channel_info * const nouveau_info[] = {
+ 	HWMON_CHANNEL_INFO(pwm,
+ 			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
+ 	HWMON_CHANNEL_INFO(power,
+-			   HWMON_P_INPUT | HWMON_P_MAX | HWMON_P_CRIT),
++			   HWMON_P_INPUT | HWMON_P_MAX | HWMON_P_CRIT |
++			   HWMON_P_CAP | HWMON_P_CAP_MIN | HWMON_P_CAP_MAX),
+ 	NULL
+ };
+ 
+@@ -381,6 +382,21 @@ nouveau_power_is_visible(const void *data, u32 attr, int channel)
+ {
+ 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
+ 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
++	struct nvkm_pmu *pmu = nvxx_device(drm)->pmu;
++
++	switch (attr) {
++	case hwmon_power_cap:
++		if (!gp102_pmu_power_cap_get(pmu, NULL, NULL, NULL))
++			return 0644;
++		return 0;
++	case hwmon_power_cap_min:
++	case hwmon_power_cap_max:
++		if (!gp102_pmu_power_cap_get(pmu, NULL, NULL, NULL))
++			return 0444;
++		return 0;
++	default:
++		break;
++	}
+ 
+ 	if (!iccsense || !iccsense->data_valid || list_empty(&iccsense->rails))
+ 		return 0;
+@@ -640,6 +656,32 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
+ 	struct drm_device *drm_dev = dev_get_drvdata(dev);
+ 	struct nouveau_drm *drm = nouveau_drm(drm_dev);
+ 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
++	struct nvkm_pmu *pmu = nvxx_device(drm)->pmu;
++	u32 cur_mw, min_mw, max_mw;
++	int ret;
++
++	switch (attr) {
++	case hwmon_power_cap:
++		ret = gp102_pmu_power_cap_get(pmu, &cur_mw, NULL, NULL);
++		if (ret)
++			return ret;
++		*val = (long)cur_mw * 1000;
++		return 0;
++	case hwmon_power_cap_min:
++		ret = gp102_pmu_power_cap_get(pmu, NULL, &min_mw, NULL);
++		if (ret)
++			return ret;
++		*val = (long)min_mw * 1000;
++		return 0;
++	case hwmon_power_cap_max:
++		ret = gp102_pmu_power_cap_get(pmu, NULL, NULL, &max_mw);
++		if (ret)
++			return ret;
++		*val = (long)max_mw * 1000;
++		return 0;
++	default:
++		break;
++	}
+ 
+ 	if (!iccsense)
+ 		return -EOPNOTSUPP;
+@@ -663,6 +705,21 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
+ 	return 0;
+ }
+ 
++static int
++nouveau_power_write(struct device *dev, u32 attr, int channel, long val)
++{
++	struct drm_device *drm_dev = dev_get_drvdata(dev);
++	struct nouveau_drm *drm = nouveau_drm(drm_dev);
++	struct nvkm_pmu *pmu = nvxx_device(drm)->pmu;
++
++	if (attr != hwmon_power_cap)
++		return -EOPNOTSUPP;
++	if (val < 0 || val > (long)U32_MAX * 1000)
++		return -EINVAL;
++
++	return gp102_pmu_power_cap_set(pmu, (u32)(val / 1000));
++}
++
+ static int
+ nouveau_temp_write(struct device *dev, u32 attr, int channel, long val)
+ {
+@@ -794,6 +851,8 @@ nouveau_write(struct device *dev, enum hwmon_sensor_types type, u32 attr,
+ 		return nouveau_temp_write(dev, attr, channel, val);
+ 	case hwmon_pwm:
+ 		return nouveau_pwm_write(dev, attr, channel, val);
++	case hwmon_power:
++		return nouveau_power_write(dev, attr, channel, val);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index 460a50c..8225b8c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -406,7 +406,6 @@ gp102_active_fbpa_mask(struct nvkm_device *device)
+ 	return mask ?: 0x1;
+ }
+ 
+-
+ u32
+ gp102_pmu_cur_seq(struct gp102_pmu *pmu)
+ {
+@@ -425,6 +424,50 @@ gp102_pmu_handle_event_locked(struct gp102_pmu *pmu, u8 unit, u8 size,
+ 		return;
+ 	}
+ 
++	/* PMU_UNIT_PERF (0x13) DOMGRP limits event (48 bytes):
++	 *   w[0] = RM_FLCN_QUEUE_HDR (unit=0x13, size=0x30)
++	 *   w[4] = PMU timestamp
++	 *   w[5] = eventType (0 = DOMGRP limits)
++	 *   w[6] = domGrp[0].pstate, w[7] = domGrp[0].gpc2clk (2x kHz)
++	 *   w[9] = domGrp[1].pstate, w[10] = domGrp[1].gpc2clk (2x kHz)
++	 * Apply/lift clamp via tdp_work so we never issue nested RPCs from
++	 * inside MSGQ drain.
++	 */
++	if (unit == 0x13 && size >= 0x28 && (w[5] & 0xff) == 0) {
++		unsigned long cflags;
++		u32 gpc2_khz = 0xffffffff;
++		u32 cap_khz;
++
++		if (w[7] && w[7] != 0xffffffff)
++			gpc2_khz = min(gpc2_khz, w[7]);
++		if (size >= 0x30 && w[10] && w[10] != 0xffffffff)
++			gpc2_khz = min(gpc2_khz, w[10]);
++
++		cap_khz = (gpc2_khz != 0xffffffff) ? (gpc2_khz / 2) : 0;
++
++		spin_lock_irqsave(&pmu->clamp_lock, cflags);
++		pmu->domgrp_events++;
++		pmu->last_domgrp0_pstate = w[6];
++		pmu->last_domgrp0_gpc2_khz = w[7];
++		pmu->last_domgrp1_pstate = size >= 0x30 ? w[9] : 0;
++		pmu->last_domgrp1_gpc2_khz = size >= 0x30 ? w[10] : 0;
++		spin_unlock_irqrestore(&pmu->clamp_lock, cflags);
++
++		if (cap_khz != pmu->tdp_gpc_cap_khz) {
++			u32 prev = pmu->tdp_gpc_cap_khz;
++
++			pmu->tdp_gpc_cap_khz = cap_khz;
++			if (!prev || !cap_khz ||
++			    abs((int)cap_khz - (int)prev) >= 27000)
++				nvkm_debug(subdev,
++					   "PMU PERF DOMGRP cap: %u kHz (p0=%u/%u p1=%u/%u)\n",
++					   cap_khz, w[6], w[7], w[9], w[10]);
++			if (!READ_ONCE(pmu->stopping))
++				schedule_work(&pmu->tdp_work);
++		}
++		return;
++	}
++
+ 	/* Suppress duplicate consecutive async events (ignore w[4] timestamp). */
+ 	if (w[0] == pmu->last_event_hdr && w[1] == pmu->last_event_w2 &&
+ 	    w[5] == pmu->last_event_w3 && w[6] == pmu->last_event_w4)
+@@ -1271,6 +1314,9 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 	WRITE_ONCE(pmu->stopping, true);
+ 	cancel_work_sync(&pmu->fan_work);
+ 	cancel_work_sync(&pmu->msg_work);
++	cancel_work_sync(&pmu->tdp_work);
++	gp102_pmu_clamp_update(pmu, 0, false);
++	pmu->tdp_gpc_cap_khz = 0;
+ 	pmu->req_gpc_khz = 0;
+ 	pmu->cur_gpc_khz = 0;
+ 
+@@ -1296,13 +1342,19 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 
+ 	if (pmu->super_surface && !(nvkm_falcon_rd32(falcon, 0x100) & 0x10)) {
+ 		u32 vid1, plm_before, plm_after;
++		bool mclk_safe_for_boot_volt;
+ 
++		/* 2. Step MCLK safely back to boot 405 MHz (5005 -> 810 -> 405)
++		 * only if we moved MCLK away from boot. Verify each hop and its
++		 * live MCLK readback before lowering NVVDD.
++		 */
++		mclk_safe_for_boot_volt = gp102_pmu_mclk_fini(pmu);
+ 
+ 		/* 3. Restore NVVDD PWM to boot voltage if we initialized/raised it
+ 		 * and verified MCLK returned to its boot rung.
+ 		 */
+ 		vid1 = nvkm_rd32(device, 0x020344);
+-		if (pmu->volt_inited &&
++		if (mclk_safe_for_boot_volt && pmu->volt_inited &&
+ 		    (vid1 & 0xfff) > (pmu->boot_vid1 & 0xfff)) {
+ 			u32 boot_uv = pmu->volt_cfg.base_uv +
+ 				      (pmu->boot_vid1 & 0xfff) * pmu->volt_cfg.step_uv;
+@@ -1427,9 +1479,11 @@ gp102_pmu_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 	mutex_init(&pmu->lock);
+ 	mutex_init(&pmu->gpc_lock);
+ 	spin_lock_init(&pmu->fan_lock);
++	spin_lock_init(&pmu->clamp_lock);
+ 	init_completion(&pmu->msg_done);
+ 	INIT_WORK(&pmu->fan_work, gp102_pmu_fan_work);
+ 	INIT_WORK(&pmu->msg_work, gp102_pmu_msg_work);
++	INIT_WORK(&pmu->tdp_work, gp102_pmu_tdp_work);
+ 	*ppmu = &pmu->base;
+ 	return nvkm_pmu_ctor(gp102_pmu_fwif, device, type, inst, &pmu->base);
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index 2b9eee7..9ca1e07 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -186,10 +186,23 @@ struct gp102_pmu {
+ 	u32 vf_p0_knee_gpc_khz;
+ 	ktime_t vf_last_query;
+ 	spinlock_t fan_lock;
++	spinlock_t clamp_lock;
+ 	struct work_struct fan_work;
+ 	struct work_struct msg_work;
++	struct work_struct tdp_work;
+ 	u32 req_gpc_khz;
++	u32 eff_gpc_khz;
+ 	u32 cur_gpc_khz;
++	u32 tdp_gpc_cap_khz;
++	bool clamp_active;
++	ktime_t clamp_since;
++	u64 clamp_total_ns;
++	u64 clamp_count;
++	u64 domgrp_events;
++	u32 last_domgrp0_pstate;
++	u32 last_domgrp0_gpc2_khz;
++	u32 last_domgrp1_pstate;
++	u32 last_domgrp1_gpc2_khz;
+ 	u32 last_event_hdr;
+ 	u32 last_event_w2;
+ 	u32 last_event_w3;
+@@ -229,8 +242,9 @@ int gp102_pmu_volt_init_locked(struct gp102_pmu *pmu);
+ int gp102_pmu_volt_set_uv(struct gp102_pmu *pmu, u32 uv);
+ u32 gp102_pmu_eff_max_uv(const struct gp102_pmu *pmu);
+ 
+-/* Board power policy and PMGR setup (gp102_power.c) */
++/* Board power policy, cap control, and TDP throttling (gp102_power.c) */
+ int gp102_pmu_pmgr_init_locked(struct gp102_pmu *pmu);
++void gp102_pmu_tdp_work(struct work_struct *work);
+ 
+ /* VFE, CLK/NAFLL, and VF curve control (gp102_clk.c) */
+ int gp102_pmu_vfe_clk_init_locked(struct gp102_pmu *pmu);
+@@ -240,6 +254,10 @@ int gp102_pmu_perf_status_locked(struct gp102_pmu *pmu, u8 pstate_idx,
+ void gp102_pmu_calc_slave_clks(struct gp102_pmu *pmu, u32 gpc_khz,
+ 			       u32 *xbar_khz, u32 *sys_khz);
+ u32 gp102_pmu_max_gpc_ndiv(const struct gp102_pmu *pmu);
++void gp102_pmu_clamp_update(struct gp102_pmu *pmu, u32 eff_khz, bool active);
++void gp102_pmu_vf_refresh_maybe(struct gp102_pmu *pmu);
++int gp102_pmu_gpc_volt_apply(struct gp102_pmu *pmu, u32 req_khz,
++			     bool update_req, const char *tag);
+ u32 gp102_pmu_gpc_cur_khz(struct nvkm_pmu *base);
+ int gp102_pmu_gpc_clamp_for_mclk_locked(struct gp102_pmu *pmu);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+index f735fa3..0f9cdac 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+@@ -1354,6 +1354,146 @@ gp102_pmu_clk_inject_locked(struct gp102_pmu *pmu, u32 gpc_khz,
+ 	return ret;
+ }
+ 
++void
++gp102_pmu_clamp_update(struct gp102_pmu *pmu, u32 eff_khz, bool active)
++{
++	unsigned long flags;
++	ktime_t now;
++
++	spin_lock_irqsave(&pmu->clamp_lock, flags);
++	pmu->eff_gpc_khz = eff_khz;
++	if (active != pmu->clamp_active) {
++		now = ktime_get();
++		if (active) {
++			pmu->clamp_active = true;
++			pmu->clamp_since = now;
++			pmu->clamp_count++;
++		} else {
++			pmu->clamp_total_ns +=
++				(u64)ktime_to_ns(ktime_sub(now, pmu->clamp_since));
++			pmu->clamp_active = false;
++			pmu->clamp_since = 0;
++		}
++	}
++	spin_unlock_irqrestore(&pmu->clamp_lock, flags);
++}
++
++void
++gp102_pmu_vf_refresh_maybe(struct gp102_pmu *pmu)
++{
++	if (!READ_ONCE(pmu->clk_inited) || READ_ONCE(pmu->stopping))
++		return;
++	if (ktime_ms_delta(ktime_get(), READ_ONCE(pmu->vf_last_query)) < 2000)
++		return;
++
++	mutex_lock(&pmu->lock);
++	if (pmu->clk_inited && gp102_pmu_alive_locked(pmu) &&
++	    ktime_ms_delta(ktime_get(), pmu->vf_last_query) >= 2000)
++		gp102_pmu_vf_query_locked(pmu);
++	mutex_unlock(&pmu->lock);
++}
++
++int
++gp102_pmu_gpc_volt_apply(struct gp102_pmu *pmu, u32 req_khz, bool update_req,
++			 const char *reason)
++{
++	struct nvkm_pmu *base = &pmu->base;
++	struct nvkm_device *device = base->subdev.device;
++	u32 req_gpc, cur_gpc, tdp_cap, target_gpc, ndiv, max_ndiv, xbar_khz, sys_khz, mclk_khz, target_uv;
++	bool clamped;
++	int ret;
++
++	if (READ_ONCE(pmu->stopping))
++		return -ENODEV;
++
++	gp102_pmu_vf_refresh_maybe(pmu);
++
++	mutex_lock(&pmu->gpc_lock);
++	mutex_lock(&pmu->lock);
++	if (READ_ONCE(pmu->stopping) || !gp102_pmu_alive_locked(pmu) ||
++	    !pmu->clk_inited || !pmu->fan_inited) {
++		mutex_unlock(&pmu->lock);
++		mutex_unlock(&pmu->gpc_lock);
++		return -ENODEV;
++	}
++	max_ndiv = gp102_pmu_max_gpc_ndiv(pmu);
++	if (update_req) {
++		u32 rndiv = clamp_t(u32, DIV_ROUND_CLOSEST(req_khz * 32, 405000),
++				    11, max_ndiv);
++
++		pmu->req_gpc_khz = (rndiv * 405000) / 32;
++	}
++	req_gpc = pmu->req_gpc_khz;
++	cur_gpc = pmu->cur_gpc_khz;
++	tdp_cap = pmu->tdp_gpc_cap_khz;
++	mutex_unlock(&pmu->lock);
++
++	if (!req_gpc) {
++		mutex_unlock(&pmu->gpc_lock);
++		return 0;
++	}
++
++	if (tdp_cap && tdp_cap < req_gpc && req_gpc > GP102_DVFS_P8_MAX_KHZ) {
++		target_gpc = max_t(u32, tdp_cap, GP102_DVFS_P8_MAX_KHZ);
++		ndiv = clamp_t(u32, (target_gpc * 32) / 405000, 48, max_ndiv);
++	} else {
++		target_gpc = req_gpc;
++		ndiv = clamp_t(u32, DIV_ROUND_CLOSEST(target_gpc * 32, 405000),
++			       11, max_ndiv);
++	}
++	target_gpc = (ndiv * 405000) / 32;
++	clamped = tdp_cap && target_gpc < req_gpc;
++	gp102_pmu_calc_slave_clks(pmu, target_gpc, &xbar_khz, &sys_khz);
++	if (target_gpc == cur_gpc) {
++		gp102_pmu_clamp_update(pmu, target_gpc, clamped);
++		mutex_unlock(&pmu->gpc_lock);
++		return 0;
++	}
++
++	mclk_khz = gp102_pmu_mclk_cur(device);
++	target_uv = gp102_pmu_vf_target_uv(base, target_gpc, mclk_khz);
++
++	if (target_gpc > cur_gpc) {
++		u32 cur_uv = 0;
++
++		if (gp102_pmu_volt_get(base, &cur_uv) || cur_uv < target_uv) {
++			ret = gp102_pmu_volt_set(base, target_uv);
++			if (ret) {
++				mutex_unlock(&pmu->gpc_lock);
++				return ret;
++			}
++		}
++	}
++
++	mutex_lock(&pmu->lock);
++	if (!READ_ONCE(pmu->stopping) && gp102_pmu_alive_locked(pmu) &&
++	    pmu->clk_inited)
++		ret = gp102_pmu_clk_inject_locked(pmu, target_gpc, xbar_khz, sys_khz);
++	else
++		ret = -ENODEV;
++	mutex_unlock(&pmu->lock);
++	if (ret) {
++		mutex_unlock(&pmu->gpc_lock);
++		return ret;
++	}
++
++	gp102_pmu_clamp_update(pmu, target_gpc, clamped);
++
++	if (target_gpc < cur_gpc) {
++		u32 min_uv = max(target_uv, gp102_pmu_mclk_min_uv(base));
++		u32 cur_uv = 0;
++
++		if (!gp102_pmu_volt_get(base, &cur_uv) && cur_uv > min_uv)
++			gp102_pmu_volt_set(base, min_uv);
++	}
++
++	mutex_unlock(&pmu->gpc_lock);
++	nvkm_debug(&base->subdev, "PMU %s: GPC %u -> %u kHz (cap=%u req=%u)\n",
++		   reason, cur_gpc, target_gpc, tdp_cap, req_gpc);
++	return 0;
++}
++
++
+ u32
+ gp102_pmu_gpc_cur_khz(struct nvkm_pmu *base)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c
+index 7cbb332..3e8f44f 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c
+@@ -448,6 +448,7 @@ gp102_pmu_build_pmgr_groups(struct gp102_pmu *pmu)
+  * PWR_POLICY has live non-zero domain frequencies (kHz) for VF lookups.
+  */
+ 
++/* Caller holds pmu->lock. Initializes PMGR (I2C/PWR_EQU/DEV/CH/POLICY + PMGR_LOAD). */
+ static bool gp102_pmu_parse_pwr_bios(struct gp102_pmu *pmu);
+ 
+ int
+@@ -582,3 +583,153 @@ gp102_pmu_parse_pwr_bios(struct gp102_pmu *pmu)
+ 	return true;
+ }
+ 
++int
++gp102_pmu_power_cap_get(struct nvkm_pmu *base, u32 *cur_mw, u32 *min_mw, u32 *max_mw)
++{
++	struct gp102_pmu *pmu;
++
++	if (!base || base->func != &gp102_pmu_func || !gp102_pmu_is_alive(base) ||
++	    base->subdev.device->chipset != 0x134)
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++	mutex_lock(&pmu->lock);
++	if (!gp102_pmu_parse_pwr_bios(pmu)) {
++		mutex_unlock(&pmu->lock);
++		return -ENODEV;
++	}
++	if (cur_mw)
++		*cur_mw = pmu->pwr_cfg.cur_mw;
++	if (min_mw)
++		*min_mw = pmu->pwr_cfg.min_mw;
++	if (max_mw)
++		*max_mw = pmu->pwr_cfg.max_mw;
++	mutex_unlock(&pmu->lock);
++	return 0;
++}
++
++int
++gp102_pmu_power_cap_set(struct nvkm_pmu *base, u32 cap_mw)
++{
++	struct gp102_pmu *pmu;
++	struct nvkm_subdev *subdev;
++	struct nvkm_device *device;
++	struct nvkm_memory *ring;
++	u32 prev_mw, dst, seq, ctl, st;
++	int ret;
++
++	if (!base || base->func != &gp102_pmu_func || !gp102_pmu_is_alive(base) ||
++	    base->subdev.device->chipset != 0x134)
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++	subdev = &base->subdev;
++	device = subdev->device;
++
++	mutex_lock(&pmu->lock);
++	if (!gp102_pmu_alive_locked(pmu) || !gp102_pmu_parse_pwr_bios(pmu)) {
++		mutex_unlock(&pmu->lock);
++		return -ENODEV;
++	}
++	if (cap_mw < pmu->pwr_cfg.min_mw || cap_mw > pmu->pwr_cfg.max_mw) {
++		mutex_unlock(&pmu->lock);
++		return -EINVAL;
++	}
++
++	prev_mw = pmu->pwr_cfg.cur_mw;
++	pmu->pwr_cfg.cur_mw = cap_mw;
++
++	if (!pmu->clk_inited) {
++		ret = gp102_pmu_vfe_clk_init_locked(pmu);
++		if (ret || !pmu->pmgr_inited) {
++			pmu->pwr_cfg.cur_mw = prev_mw;
++			mutex_unlock(&pmu->lock);
++			return ret ?: -EIO;
++		}
++		pmu->user_cap_mw = cap_mw;
++		nvkm_info(subdev, "PMU PMGR power cap set to %u mW (range %u..%u mW)\n",
++			  cap_mw, pmu->pwr_cfg.min_mw, pmu->pwr_cfg.max_mw);
++		mutex_unlock(&pmu->lock);
++		return 0;
++	}
++	if (!pmu->pmgr_inited) {
++		ret = gp102_pmu_pmgr_init_locked(pmu);
++		if (ret) {
++			pmu->pwr_cfg.cur_mw = prev_mw;
++			mutex_unlock(&pmu->lock);
++			return ret;
++		}
++		pmu->user_cap_mw = cap_mw;
++		nvkm_info(subdev, "PMU PMGR power cap set to %u mW (range %u..%u mW)\n",
++			  cap_mw, pmu->pwr_cfg.min_mw, pmu->pwr_cfg.max_mw);
++		mutex_unlock(&pmu->lock);
++		return 0;
++	}
++
++	ring = pmu->super_surface;
++	nvkm_kmap(ring);
++	{
++		u32 mask = pmu->pwr_cfg.cap_pol_mask;
++		int i;
++
++		for (i = 0; i < 24; i++) {
++			if (!(mask & BIT(i)))
++				continue;
++			dst = GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0xa0 + i * 0x1e0;
++			nvkm_wo32(ring, dst + 0x10, cap_mw);
++			nvkm_wo32(ring, dst + 0x20, cap_mw);
++			nvkm_wo32(ring, dst + 0x24, cap_mw);
++			nvkm_wo32(ring, dst + 0x2c, cap_mw);
++		}
++	}
++	nvkm_done(ring);
++	nvkm_wr32(device, 0x70000, 1);
++	nvkm_rd32(device, 0x70000);
++
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x208, 0x00010c18, 0x00001800,
++			     0x29, 0, 0, "PWR_POLICY_CAP");
++	if (!ret) {
++		nvkm_kmap(ring);
++		st = nvkm_ro32(ring, 0x8200 + seq * 0x800 + 0x18);
++		nvkm_done(ring);
++		if (st & 0xff00) {
++			nvkm_warn(subdev, "PMU PWR_POLICY_CAP status error: %08x\n", st);
++			ret = -EIO;
++		}
++	}
++	if (ret) {
++		u32 mask = pmu->pwr_cfg.cap_pol_mask;
++		int i;
++
++		nvkm_kmap(ring);
++		for (i = 0; i < 24; i++) {
++			if (!(mask & BIT(i)))
++				continue;
++			dst = GP102_PMU_R580_SS_OFFSET_PWR_POLICY + 0xa0 + i * 0x1e0;
++			nvkm_wo32(ring, dst + 0x10, prev_mw);
++			nvkm_wo32(ring, dst + 0x20, prev_mw);
++			nvkm_wo32(ring, dst + 0x24, prev_mw);
++			nvkm_wo32(ring, dst + 0x2c, prev_mw);
++		}
++		nvkm_done(ring);
++		pmu->pwr_cfg.cur_mw = prev_mw;
++		mutex_unlock(&pmu->lock);
++		return ret;
++	}
++
++	pmu->user_cap_mw = cap_mw;
++	nvkm_info(subdev, "PMU PMGR power cap set to %u mW (range %u..%u mW)\n",
++		  cap_mw, pmu->pwr_cfg.min_mw, pmu->pwr_cfg.max_mw);
++	mutex_unlock(&pmu->lock);
++	return 0;
++}
++
++void
++gp102_pmu_tdp_work(struct work_struct *work)
++{
++	struct gp102_pmu *pmu = container_of(work, struct gp102_pmu, tdp_work);
++
++	gp102_pmu_gpc_volt_apply(pmu, 0, false, "TDP throttle");
++}
++
+-- 
+2.47.3
+

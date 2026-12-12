@@ -1,0 +1,172 @@
+From 64e3d1d9eac0b76cc9aae6dadfd6b650876e4cc4 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 14:00:09 +1300
+Subject: [PATCH 34/41] drm/nouveau/therm/gp100: enable Pascal ELCG and GP102
+ FBPA clock gating
+
+Wire Pascal engine-level clock gating (ELCG) via PTOP engine IDs in therm/gp100 and GP102 FBPA clock gating (0x9a0000 = 0x43) in fb/gp102. Enabled by default on Pascal and overridable with NvPmEnableGating=0; reduces GP104 P8 idle power by ~1.6-1.9 W.
+---
+ nvkm/subdev/fb/gp102.c    | 23 ++++++++++++-
+ nvkm/subdev/therm/gp100.c | 69 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 90 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gp102.c
+index 534553c..b61dd37 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gp102.c
+@@ -25,6 +25,7 @@
+ #include "ram.h"
+ 
+ #include <engine/nvdec.h>
++#include <subdev/therm.h>
+ 
+ int
+ gp102_fb_vpr_scrub(struct nvkm_fb *fb)
+@@ -65,11 +66,30 @@ gp102_fb_oneinit(struct nvkm_fb *fb)
+ 	return gf100_fb_oneinit(fb);
+ }
+ 
++static const struct nvkm_therm_clkgate_init
++gp102_fb_clkgate_blcg_init_main_0[] = {
++	{ 0x9a0000, 1, 0x00000043 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_pack
++gp102_fb_clkgate_pack[] = {
++	{ gp102_fb_clkgate_blcg_init_main_0 },
++	{}
++};
++
++static void
++gp102_fb_init(struct nvkm_fb *base)
++{
++	gm200_fb_init(base);
++	gf100_fb_init(base);
++}
++
+ static const struct nvkm_fb_func
+ gp102_fb = {
+ 	.dtor = gf100_fb_dtor,
+ 	.oneinit = gp102_fb_oneinit,
+-	.init = gm200_fb_init,
++	.init = gp102_fb_init,
+ 	.init_remapper = gp100_fb_init_remapper,
+ 	.init_page = gm200_fb_init_page,
+ 	.sysmem.flush_page_init = gf100_fb_sysmem_flush_page_init,
+@@ -77,6 +97,7 @@ gp102_fb = {
+ 	.vpr.scrub_required = gp102_fb_vpr_scrub_required,
+ 	.vpr.scrub = gp102_fb_vpr_scrub,
+ 	.ram_new = gp102_ram_new,
++	.clkgate_pack = gp102_fb_clkgate_pack,
+ };
+ 
+ int
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
+index 80ce85a..152741b 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
+@@ -22,10 +22,12 @@
+  * Authors: Rhys Kidd
+  */
+ #include "priv.h"
++#include <core/option.h>
+ #include <linux/bitops.h>
+ #include <subdev/bios/bit.h>
+ #include <subdev/pmu.h>
+ #include <subdev/timer.h>
++#include <subdev/top.h>
+ 
+ #include <subdev/gsp.h>
+ 
+@@ -187,6 +189,62 @@ gp100_therm_program_alarms(struct nvkm_therm *therm)
+ 	nvkm_therm_program_alarms_polling(therm);
+ }
+ 
++static u32
++gp100_clkgate_engine_mask(struct nvkm_device *device)
++{
++	struct nvkm_top_device *info;
++	u32 mask = 0;
++
++	if (!device->top)
++		return 0;
++
++	list_for_each_entry(info, &device->top->device, head) {
++		if (info->engine >= 0 && info->engine < 24)
++			mask |= BIT(info->engine);
++	}
++	return mask;
++}
++
++static void
++gp100_clkgate_enable(struct nvkm_therm *therm)
++{
++	struct nvkm_device *device = therm->subdev.device;
++	u32 mask = gp100_clkgate_engine_mask(device);
++	int i;
++
++	if (!mask)
++		return;
++
++	/* Program ENG_MANT, ENG_FILTER */
++	for (i = 0; i < 24; i++) {
++		if (mask & BIT(i))
++			nvkm_mask(device, 0x020200 + i * 4, 0xff00, 0x4500);
++	}
++
++	nvkm_wr32(device, 0x020288, 0x00001000);
++	nvkm_wr32(device, 0x02028c, 0x00001000);
++
++	/* Enable ELCG (ENG_CLK = RUN -> AUTO) */
++	for (i = 0; i < 24; i++) {
++		if (mask & BIT(i))
++			nvkm_mask(device, 0x020200 + i * 4, 0x00ff, 0x0045);
++	}
++}
++
++static void
++gp100_clkgate_fini(struct nvkm_therm *therm, bool suspend)
++{
++	struct nvkm_device *device = therm->subdev.device;
++	u32 mask = gp100_clkgate_engine_mask(device);
++	int i;
++
++	/* Disable ELCG (ENG_CLK = AUTO -> RUN) */
++	for (i = 0; i < 24; i++) {
++		if (mask & BIT(i))
++			nvkm_mask(device, 0x020200 + i * 4, 0x00ff, 0x0044);
++	}
++}
++
+ static const struct nvkm_therm_func
+ gp100_therm = {
+ 	.init = gp100_therm_init,
+@@ -197,14 +255,23 @@ gp100_therm = {
+ 	.temp_get = gp100_temp_get,
+ 	.fan_sense = gp100_therm_fan_sense,
+ 	.program_alarms = gp100_therm_program_alarms,
++	.clkgate_init = gf100_clkgate_init,
++	.clkgate_enable = gp100_clkgate_enable,
++	.clkgate_fini = gp100_clkgate_fini,
+ };
+ 
+ int
+ gp100_therm_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 		struct nvkm_therm **ptherm)
+ {
++	int ret;
++
+ 	if (nvkm_gsp_rm(device->gsp))
+ 		return -ENODEV;
+ 
+-	return nvkm_therm_new_(&gp100_therm, device, type, inst, ptherm);
++	ret = nvkm_therm_new_(&gp100_therm, device, type, inst, ptherm);
++	if (!ret && *ptherm && device->card_type == GP100)
++		(*ptherm)->clkgating_enabled =
++			nvkm_boolopt(device->cfgopt, "NvPmEnableGating", true);
++	return ret;
+ }
+-- 
+2.47.3
+

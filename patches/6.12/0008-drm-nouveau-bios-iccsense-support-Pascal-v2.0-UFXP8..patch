@@ -1,0 +1,151 @@
+From 4b68a81944f891e7aacf66e39e46ab7089004aae Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 28 Nov 2026 16:32:15 +1300
+Subject: [PATCH 08/41] drm/nouveau/bios/iccsense: support Pascal v2.0 UFXP8.8
+ shunt encoding
+
+In VBIOS POWER_SENSE (PWR_DEVICE) table v2.0, bit 0 of the per-entry
+flags byte at entry + 0x2 indicates that INA3221/INA2x9 shunt resistor
+values are stored as 16-bit UFXP8.8 milliohms rather than an 8-bit
+integer milliohm value plus a flags byte. This allows fractional shunt
+values such as 2.5 mOhm (0x0280) and 5.0 mOhm (0x0500) to be encoded
+exact to 1/256 mOhm.
+
+Store shunt resistance in microohms (u32 uohm) across pwr_rail_resistor_t
+and nvkm_iccsense_rail, decode UFXP8.8 as ((u32)raw * 1000) >> 8 when
+v2.0 flag bit 0 is set, and use 64-bit division with signed 16-bit
+shunt/bus register sign extension in nvkm_iccsense_poll_lane().
+---
+ include/nvkm/subdev/bios/iccsense.h |  2 +-
+ nvkm/subdev/bios/iccsense.c         | 11 +++++++++--
+ nvkm/subdev/iccsense/base.c         | 22 +++++++++++++---------
+ nvkm/subdev/iccsense/priv.h         |  2 +-
+ 4 files changed, 24 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/iccsense.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/iccsense.h
+index 4c108fd..00c87d1 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/iccsense.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/iccsense.h
+@@ -2,7 +2,7 @@
+ #ifndef __NVBIOS_ICCSENSE_H__
+ #define __NVBIOS_ICCSENSE_H__
+ struct pwr_rail_resistor_t {
+-	u8 mohm;
++	u32 uohm;
+ 	bool enabled;
+ };
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/bios/iccsense.c b/drivers/gpu/drm/nouveau/nvkm/subdev/bios/iccsense.c
+index dea444d..3184ca2 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/bios/iccsense.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/bios/iccsense.c
+@@ -119,8 +119,15 @@ nvbios_iccsense_parse(struct nvkm_bios *bios, struct nvbios_iccsense *iccsense)
+ 		}
+ 
+ 		for (r = 0; r < rail->resistor_count; ++r) {
+-			rail->resistors[r].mohm = nvbios_rd08(bios, entry + res_start + r * 2);
+-			rail->resistors[r].enabled = !(nvbios_rd08(bios, entry + res_start + r * 2 + 1) & 0x40);
++			u16 raw = nvbios_rd16(bios, entry + res_start + r * 2);
++
++			if (ver == 0x20 && (nvbios_rd08(bios, entry + 0x2) & 0x01)) {
++				rail->resistors[r].uohm = ((u32)raw * 1000) >> 8;
++				rail->resistors[r].enabled = raw != 0;
++			} else {
++				rail->resistors[r].uohm = (u32)(raw & 0xff) * 1000;
++				rail->resistors[r].enabled = !((raw >> 8) & 0x40);
++			}
+ 		}
+ 		rail->config = nvbios_rd16(bios, entry + res_start + rail->resistor_count * 2);
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
+index 8f0ccd3..f48cdc8 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
+@@ -23,6 +23,7 @@
+  */
+ #include "priv.h"
+ 
++#include <linux/math64.h>
+ #include <subdev/bios.h>
+ #include <subdev/bios/extdev.h>
+ #include <subdev/bios/iccsense.h>
+@@ -47,7 +48,7 @@ nvkm_iccsense_validate_device(struct i2c_adapter *i2c, u8 addr,
+ 
+ static int
+ nvkm_iccsense_poll_lane(struct i2c_adapter *i2c, u8 addr, u8 shunt_reg,
+-			u8 shunt_shift, u8 bus_reg, u8 bus_shift, u8 shunt,
++			u8 shunt_shift, u8 bus_reg, u8 bus_shift, u32 shunt_uohm,
+ 			u16 lsb)
+ {
+ 	int vshunt = nv_rd16i2cr(i2c, addr, shunt_reg);
+@@ -56,10 +57,12 @@ nvkm_iccsense_poll_lane(struct i2c_adapter *i2c, u8 addr, u8 shunt_reg,
+ 	if (vshunt < 0 || vbus < 0)
+ 		return -EINVAL;
+ 
+-	vshunt >>= shunt_shift;
+-	vbus >>= bus_shift;
++	vshunt = (s16)vshunt >> shunt_shift;
++	vbus = (s16)vbus >> bus_shift;
++	if (vshunt < 0 || vbus < 0)
++		return 0;
+ 
+-	return vbus * vshunt * lsb / shunt;
++	return div_u64((u64)vbus * vshunt * lsb * 1000ULL, shunt_uohm);
+ }
+ 
+ static int
+@@ -68,7 +71,7 @@ nvkm_iccsense_ina2x9_read(struct nvkm_iccsense *iccsense,
+ 			  u8 shunt_reg, u8 bus_reg)
+ {
+ 	return nvkm_iccsense_poll_lane(rail->sensor->i2c, rail->sensor->addr,
+-				       shunt_reg, 0, bus_reg, 3, rail->mohm,
++				       shunt_reg, 0, bus_reg, 3, rail->uohm,
+ 				       10 * 4);
+ }
+ 
+@@ -92,7 +95,7 @@ nvkm_iccsense_ina3221_read(struct nvkm_iccsense *iccsense,
+ {
+ 	return nvkm_iccsense_poll_lane(rail->sensor->i2c, rail->sensor->addr,
+ 				       1 + (rail->idx * 2), 3,
+-				       2 + (rail->idx * 2), 3, rail->mohm,
++				       2 + (rail->idx * 2), 3, rail->uohm,
+ 				       40 * 8);
+ }
+ 
+@@ -262,7 +265,7 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
+ 			int (*read)(struct nvkm_iccsense *,
+ 				    struct nvkm_iccsense_rail *);
+ 
+-			if (!res->mohm || !res->enabled)
++			if (!res->uohm || !res->enabled)
+ 				continue;
+ 
+ 			switch (sensor->type) {
+@@ -286,8 +289,9 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
+ 			rail->read = read;
+ 			rail->sensor = sensor;
+ 			rail->idx = r;
+-			rail->mohm = res->mohm;
+-			nvkm_debug(subdev, "create rail for extdev %i: { idx: %i, mohm: %i }\n", pwr_rail->extdev_id, r, rail->mohm);
++			rail->uohm = res->uohm;
++			nvkm_debug(subdev, "create rail for extdev %i: { idx: %i, uohm: %u }\n",
++				   pwr_rail->extdev_id, r, rail->uohm);
+ 			list_add_tail(&rail->head, &iccsense->rails);
+ 		}
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/priv.h b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/priv.h
+index c334411..c702e3b 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/priv.h
+@@ -19,7 +19,7 @@ struct nvkm_iccsense_rail {
+ 	int (*read)(struct nvkm_iccsense *, struct nvkm_iccsense_rail *);
+ 	struct nvkm_iccsense_sensor *sensor;
+ 	u8 idx;
+-	u8 mohm;
++	u32 uohm;
+ };
+ 
+ void nvkm_iccsense_ctor(struct nvkm_device *, enum nvkm_subdev_type, int, struct nvkm_iccsense *);
+-- 
+2.47.3
+

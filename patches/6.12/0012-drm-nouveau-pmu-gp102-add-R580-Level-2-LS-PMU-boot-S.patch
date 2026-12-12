@@ -1,0 +1,1023 @@
+From 0e11f1a6a5a095f792ce55c5214aa651103b5a7b Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:58 +1300
+Subject: [PATCH 12/41] drm/nouveau/pmu/gp102: add R580 Level-2 LS PMU boot,
+ SuperSurface, FBQ MSGQ, and ACR bootstrap
+
+Add support for booting the versioned R580 Level-2 LS PMU firmware
+(nvidia/gp104/pmu/*-580.bin) on GP102/GP104 after ACR/SEC2 bring-up,
+gated by gp102_pmu_r580_ready() which verifies that the complete 8-file
+R580 firmware set is present and matches the expected PMU os_ver
+(0x02498436) before opting into the -580 boot path.
+
+Implements per-device PMU state, SuperSurface allocation and named ABI
+layout, process-context FBQ MSGQ (SuperSurface 0x010200) draining that
+demultiplexes synchronous RPC completions (unit 0x0f, msg_id 0x04) from
+asynchronous PMU events, ACR WPR and LOGGER initialization, PMU-delegated
+ACR falcon bootstrap with NAFLL clamping, deferred initial nvkm_clk_init()
+pstate evaluation until boot_late, and clean DETACH teardown.
+---
+ include/nvkm/subdev/pmu.h |   5 +
+ nvkm/subdev/clk/base.c    |   6 +-
+ nvkm/subdev/pmu/base.c    |  16 +
+ nvkm/subdev/pmu/gp102.c   | 748 +++++++++++++++++++++++++++++++++++++-
+ nvkm/subdev/pmu/gp102.h   | 114 ++++++
+ nvkm/subdev/pmu/priv.h    |   2 +
+ 6 files changed, 885 insertions(+), 6 deletions(-)
+ create mode 100644 nvkm/subdev/pmu/gp102.h
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index f57a3a5..3defb2c 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -50,6 +50,11 @@ int gk20a_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct
+ int gm107_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gm200_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gm20b_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
++int nvkm_pmu_boot_late(struct nvkm_pmu *pmu);
++bool nvkm_pmu_has_boot_late(struct nvkm_pmu *pmu);
++bool gp102_pmu_r580_ready(struct nvkm_subdev *subdev);
++bool gp102_pmu_is_alive(struct nvkm_pmu *pmu);
++int gp102_pmu_acr_bootstrap(struct nvkm_pmu *pmu, u32 falcon_id);
+ int gp102_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gp10b_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+index 97e7746..2841fcb 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+@@ -29,6 +29,7 @@
+ #include <subdev/bios/perf.h>
+ #include <subdev/bios/vpstate.h>
+ #include <subdev/fb.h>
++#include <subdev/pmu.h>
+ #include <subdev/therm.h>
+ #include <subdev/volt.h>
+ 
+@@ -676,11 +677,12 @@ nvkm_clk_init(struct nvkm_subdev *subdev)
+ 		return clk->func->init(clk);
+ 
+ 	clk->pwrsrc = power_supply_is_system_supplied();
+-	clk->astate = clk->state_nr - 1;
++	clk->astate = nvkm_pmu_has_boot_late(subdev->device->pmu) ? 0 : clk->state_nr - 1;
+ 	clk->dstate = 0;
+ 	clk->pstate = -1;
+ 	clk->temp = 90; /* reasonable default value */
+-	nvkm_pstate_calc(clk, true);
++	if (!nvkm_pmu_has_boot_late(subdev->device->pmu))
++		nvkm_pstate_calc(clk, true);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/base.c
+index 8f2f50a..a905806 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/base.c
+@@ -109,6 +109,8 @@ nvkm_pmu_dtor(struct nvkm_subdev *subdev)
+ 	nvkm_falcon_cmdq_del(&pmu->lpq);
+ 	nvkm_falcon_cmdq_del(&pmu->hpq);
+ 	nvkm_falcon_qmgr_del(&pmu->qmgr);
++	if (pmu->func && pmu->func->dtor)
++		pmu->func->dtor(pmu);
+ 	nvkm_falcon_dtor(&pmu->falcon);
+ 	mutex_destroy(&pmu->send.mutex);
+ 	return nvkm_pmu(subdev);
+@@ -156,6 +158,20 @@ nvkm_pmu_ctor(const struct nvkm_pmu_fwif *fwif, struct nvkm_device *device,
+ 	return 0;
+ }
+ 
++bool
++nvkm_pmu_has_boot_late(struct nvkm_pmu *pmu)
++{
++	return pmu && pmu->func && pmu->func->boot_late;
++}
++
++int
++nvkm_pmu_boot_late(struct nvkm_pmu *pmu)
++{
++	if (!nvkm_pmu_has_boot_late(pmu))
++		return 0;
++	return pmu->func->boot_late(pmu);
++}
++
+ int
+ nvkm_pmu_new_(const struct nvkm_pmu_fwif *fwif, struct nvkm_device *device,
+ 	      enum nvkm_subdev_type type, int inst, struct nvkm_pmu **ppmu)
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index da5b2b2..547b90e 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -21,9 +21,34 @@
+  *
+  * Authors: Ben Skeggs <bskeggs@redhat.com>
+  */
+-#include "priv.h"
++#include "gp102.h"
+ 
++#include <core/memory.h>
++#include <core/firmware.h>
++#include <core/option.h>
++#include <linux/firmware.h>
++#include <subdev/acr.h>
++#include <subdev/bios.h>
++#include <subdev/bios/bit.h>
++#include <subdev/bios/extdev.h>
++#include <subdev/bios/rammap.h>
++#include <subdev/bios/timing.h>
++#include <subdev/clk.h>
++#include <subdev/fb.h>
++#include <subdev/gpio.h>
+ #include <subdev/gsp.h>
++#include <subdev/i2c.h>
++
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/hrtimer.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/mutex.h>
++
++#include <nvfw/flcn.h>
++#include <engine/falcon.h>
+ 
+ static const struct nvkm_falcon_func
+ gp102_pmu_flcn = {
+@@ -41,14 +66,719 @@ gp102_pmu_flcn = {
+ 	.msgq = { 0x4c8, 0x4cc, 0 },
+ };
+ 
++/*
++ * Start the ACR-loaded Level-2 LS PMU after SEC2 RTOS is up, bind its
++ * the PMU SuperSurface in VRAM, and drive voltage, GDDR5X MCLK SEQ,
++ * and autonomous THERM/FAN control over Queue 1 RPCs.
++ */
++static int gp102_pmu_boot_late(struct nvkm_pmu *);
++static void gp102_pmu_intr(struct nvkm_pmu *);
++static void gp102_pmu_fini(struct nvkm_pmu *);
++static void gp102_pmu_dtor(struct nvkm_pmu *);
++
++static const struct nvkm_pmu_func
++gp102_pmu_func = {
++	.flcn = &gp102_pmu_flcn,
++	.dtor = gp102_pmu_dtor,
++	.intr = gp102_pmu_intr,
++	.fini = gp102_pmu_fini,
++	.boot_late = gp102_pmu_boot_late,
++};
++
+ static const struct nvkm_pmu_func
+-gp102_pmu = {
++gp102_pmu_nofw_func = {
+ 	.flcn = &gp102_pmu_flcn,
++	.dtor = gp102_pmu_dtor,
++};
++
++static void
++gp102_pmu_acr_bld_patch(struct nvkm_acr *acr, u32 bld, s64 adjust)
++{
++	struct flcn_bl_dmem_desc_v2 hdr;
++
++	nvkm_robj(acr->wpr, bld, &hdr, sizeof(hdr));
++	hdr.code_dma_base = hdr.code_dma_base + adjust;
++	hdr.data_dma_base = hdr.data_dma_base + adjust;
++	nvkm_wobj(acr->wpr, bld, &hdr, sizeof(hdr));
++	flcn_bl_dmem_desc_v2_dump(&acr->subdev, &hdr);
++}
++
++static void
++gp102_pmu_acr_bld_write(struct nvkm_acr *acr, u32 bld,
++			struct nvkm_acr_lsfw *lsfw)
++{
++	const struct flcn_bl_dmem_desc_v2 hdr = {
++		.ctx_dma = FALCON_DMAIDX_UCODE,
++		.code_dma_base = lsfw->offset.img + lsfw->app_start_offset,
++		.non_sec_code_off = lsfw->app_resident_code_offset,
++		.non_sec_code_size = lsfw->app_resident_code_size,
++		.code_entry_point = lsfw->app_imem_entry,
++		.data_dma_base = lsfw->offset.img + lsfw->app_start_offset +
++				 lsfw->app_resident_data_offset,
++		.data_size = lsfw->app_resident_data_size,
++		.argc = 1,
++		.argv = 0xffd0,
++	};
++
++	nvkm_wobj(acr->wpr, bld, &hdr, sizeof(hdr));
++}
++
++/* No bootstrap_falcon: SEC2 stays ACR RTOS; PMU stays lazy in WPR. */
++static const struct nvkm_acr_lsf_func
++gp102_pmu_acr = {
++	.flags = 0x4,
++	.bld_size = sizeof(struct flcn_bl_dmem_desc_v2),
++	.bld_write = gp102_pmu_acr_bld_write,
++	.bld_patch = gp102_pmu_acr_bld_patch,
+ };
+ 
++
++bool
++gp102_pmu_r580_ready(struct nvkm_subdev *subdev)
++{
++	static const char * const req[] = {
++		"acr/bl",
++		"acr/ucode_load",
++		"sec2/desc",
++		"sec2/image",
++		"sec2/sig",
++		"pmu/image",
++		"pmu/sig",
++	};
++	const struct firmware *fw;
++	u32 os_ver = 0;
++	int i;
++
++	if (nvkm_firmware_get(subdev, "pmu/desc", 580, &fw))
++		return false;
++	if (fw->size >= 0x10)
++		os_ver = le32_to_cpu(((const __le32 *)fw->data)[3]);
++	nvkm_firmware_put(fw);
++
++	if (os_ver != GP102_PMU_R580_OS_VER) {
++		nvkm_warn(subdev,
++			  "pmu/desc-580.bin os_ver 0x%08x != 0x%08x, using stock fw\n",
++			  os_ver, GP102_PMU_R580_OS_VER);
++		return false;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(req); i++) {
++		if (nvkm_firmware_get(subdev, req[i], 580, &fw)) {
++			nvkm_warn(subdev,
++				  "incomplete R580 fw set (missing %s-580.bin), using stock fw\n",
++				  req[i]);
++			return false;
++		}
++		nvkm_firmware_put(fw);
++	}
++
++	return true;
++}
++
++static int
++gp102_pmu_load(struct nvkm_pmu *base, int ver, const struct nvkm_pmu_fwif *fwif)
++{
++	struct gp102_pmu *pmu = gp102_pmu(base);
++	int ret;
++
++	if (ver == 580 && !gp102_pmu_r580_ready(&base->subdev))
++		return -ENOENT;
++
++	ret = nvkm_acr_lsfw_load_sig_image_desc_v2(&base->subdev, &base->falcon,
++						   NVKM_ACR_LSF_PMU, "pmu/",
++						   ver, fwif->acr);
++	if (ret)
++		return ret;
++
++	pmu->os_ver = GP102_PMU_R580_OS_VER;
++	return 0;
++}
++
++static void
++pmu_wr_dmem(struct nvkm_falcon *falcon, u32 addr, u32 val)
++{
++	nvkm_falcon_wr32(falcon, 0x1c0, 0x01000000 | addr);
++	nvkm_falcon_wr32(falcon, 0x1c4, val);
++}
++
++static u32
++gp102_active_gpc_mask(struct nvkm_device *device)
++{
++	u32 num = clamp_t(u32, nvkm_rd32(device, NV_PTOP_SCAL_NUM_GPCS) & 0x1f, 1, 6);
++	u32 opt = nvkm_rd32(device, NV_FUSE_STATUS_OPT_GPC);
++	u32 mask = ((1U << num) - 1) & ~opt;
++
++	return mask ?: 0x1;
++}
++
++static u32
++gp102_pmu_cur_seq(struct gp102_pmu *pmu)
++{
++	return pmu->ls_seq & 0xf;
++}
++
++static void
++gp102_pmu_handle_event_locked(struct gp102_pmu *pmu, u8 unit, u8 size,
++			      u8 flags, u8 seq_id, const u32 *w)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++
++	if (unit == 0x0f) {
++		nvkm_debug(subdev, "PMU INIT event: size=%u w1=%08x w2=%08x w5=%08x\n",
++			   size, w[1], w[2], w[5]);
++		return;
++	}
++
++	/* Suppress duplicate consecutive async events (ignore w[4] timestamp). */
++	if (w[0] == pmu->last_event_hdr && w[1] == pmu->last_event_w2 &&
++	    w[5] == pmu->last_event_w3 && w[6] == pmu->last_event_w4)
++		return;
++	pmu->last_event_hdr = w[0];
++	pmu->last_event_w2 = w[1];
++	pmu->last_event_w3 = w[5];
++	pmu->last_event_w4 = w[6];
++
++	nvkm_info(subdev,
++		  "PMU async event unit=0x%02x size=%u flags=0x%02x seq=%u: %08x %08x %08x %08x %08x %08x\n",
++		  unit, size, flags, seq_id,
++		  w[1], w[2], w[5], w[6], w[7], w[10]);
++}
++
++/* Caller holds pmu->lock. Drains FBQ MSGQ entries from SuperSurface 0x010200,
++ * separating synchronous RPC replies (unit=0x0f, size=0x18, msg_id=0x04)
++ * from asynchronous PMU events (e.g. unit=0x13 PERF DOMGRP).
++ */
++static int
++gp102_pmu_msgq_drain_locked(struct gp102_pmu *pmu, u8 want_seq, bool *got_reply)
++{
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	struct nvkm_memory *ring = pmu->super_surface;
++	u32 head, tail;
++	int n;
++
++	if (!ring)
++		return 0;
++
++	head = nvkm_falcon_rd32(falcon, 0x4c8);
++	tail = nvkm_falcon_rd32(falcon, 0x4cc);
++	if (head == tail)
++		return 0;
++
++	if (head >= GP102_PMU_FBQ_MSGQ_SLOTS || tail >= GP102_PMU_FBQ_MSGQ_SLOTS) {
++		nvkm_falcon_wr32(falcon, 0x4cc, head);
++		if (got_reply)
++			*got_reply = true;
++		return 1;
++	}
++
++	for (n = 0; tail != head && n < GP102_PMU_FBQ_MSGQ_SLOTS; n++) {
++		u32 off = GP102_PMU_R580_SS_OFFSET_FBQ_MSGQ +
++			  tail * GP102_PMU_FBQ_MSGQ_ELEM_SIZE;
++		u32 w[16];
++		u8 unit, size, flags, seq_id, msg_id;
++		int j;
++
++		nvkm_kmap(ring);
++		for (j = 0; j < 16; j++)
++			w[j] = nvkm_ro32(ring, off + j * 4);
++		nvkm_done(ring);
++
++		tail = (tail + 1) & (GP102_PMU_FBQ_MSGQ_SLOTS - 1);
++		nvkm_falcon_wr32(falcon, 0x4cc, tail);
++
++		unit = w[0] & 0xff;
++		size = (w[0] >> 8) & 0xff;
++		flags = (w[0] >> 16) & 0xff;
++		seq_id = (w[0] >> 24) & 0xff;
++		msg_id = (w[1] >> 16) & 0xff;
++
++		if (unit == 0x0f && size == 0x18 && msg_id == 0x04) {
++			/* FBQ synchronous RPC completion (w[5] carries cmd seq_id). */
++			nvkm_debug(&pmu->base.subdev,
++				   "PMU MSGQ RPC reply seq=%u (want=%u) w2=%08x w3=%08x\n",
++				   w[5], want_seq, w[2], w[3]);
++			if (got_reply && (!want_seq || w[5] == want_seq))
++				*got_reply = true;
++		} else {
++			gp102_pmu_handle_event_locked(pmu, unit, size, flags, seq_id, w);
++		}
++
++		head = nvkm_falcon_rd32(falcon, 0x4c8);
++		if (head >= GP102_PMU_FBQ_MSGQ_SLOTS)
++			break;
++	}
++
++	return n;
++}
++
++static bool gp102_pmu_alive_locked(struct gp102_pmu *pmu);
++
++static void
++gp102_pmu_msg_work(struct work_struct *work)
++{
++	struct gp102_pmu *pmu = container_of(work, struct gp102_pmu, msg_work);
++
++	if (READ_ONCE(pmu->stopping))
++		return;
++
++	mutex_lock(&pmu->lock);
++	if (!READ_ONCE(pmu->stopping) && gp102_pmu_alive_locked(pmu))
++		gp102_pmu_msgq_drain_locked(pmu, 0, NULL);
++	mutex_unlock(&pmu->lock);
++}
++
++static int
++gp102_pmu_post(struct gp102_pmu *pmu, u32 s, const u32 *pkt, int nw,
++	       const char *tag, u32 *ctl_out)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	u32 o = 0x8200 + s * 0x800;
++	u32 pre_msg, msg, get, reply, ctl, rstat, rbody0;
++	u8 want_seq = (pkt[2] >> 24) & 0xff;
++	bool detach = !strcmp(tag, "DETACH");
++	bool msg_done = false;
++	unsigned long deadline;
++	int j, ret = 0;
++
++	/* Drain any pending msgq entries (processing queued async events). */
++	gp102_pmu_msgq_drain_locked(pmu, 0, NULL);
++	pre_msg = nvkm_falcon_rd32(falcon, 0x4c8);
++	reinit_completion(&pmu->msg_done);
++
++	nvkm_kmap(pmu->super_surface);
++	for (j = 0; j < max_t(int, nw, 16); j++)
++		nvkm_wo32(pmu->super_surface, o + j * 4, 0);
++	for (j = 0; j < nw; j++)
++		nvkm_wo32(pmu->super_surface, o + j * 4, pkt[j]);
++	nvkm_done(pmu->super_surface);
++	nvkm_wr32(subdev->device, 0x70000, 1);
++	nvkm_rd32(subdev->device, 0x70000);
++	nvkm_falcon_wr32(falcon, 0x4a4, (s + 1) & 0xf);
++	pmu->ls_seq = (s + 1) & 0xf;
++
++	deadline = jiffies + msecs_to_jiffies(200);
++	reply = 0;
++	for (;;) {
++		reinit_completion(&pmu->msg_done);
++		gp102_pmu_msgq_drain_locked(pmu, want_seq, &msg_done);
++
++		ctl = nvkm_falcon_rd32(falcon, 0x100);
++		if (ctl & 0x10)
++			break;
++		nvkm_kmap(pmu->super_surface);
++		reply = nvkm_ro32(pmu->super_surface, o + 0x20);
++		nvkm_done(pmu->super_surface);
++		if (reply && msg_done)
++			break;
++		if (detach && (nvkm_falcon_rd32(falcon, 0x3c4) & BIT(4)))
++			break;
++		if (!time_before(jiffies, deadline))
++			break;
++
++		if (!msg_done) {
++			unsigned long rem = deadline - jiffies;
++			unsigned long wait = detach ?
++					     min_t(unsigned long, rem,
++						   msecs_to_jiffies(5)) : rem;
++
++			wait_for_completion_timeout(&pmu->msg_done, wait);
++		} else {
++			usleep_range(50, 200);
++		}
++	}
++
++	msg = nvkm_falcon_rd32(falcon, 0x4c8);
++	get = nvkm_falcon_rd32(falcon, 0x4cc);
++	if ((!reply || !msg_done) && !(ctl & 0x10) &&
++	    !(detach && (nvkm_falcon_rd32(falcon, 0x3c4) & BIT(4)))) {
++		nvkm_warn(subdev,
++			  "PMU RPC %s slot %u msgq timeout (reply=%u msg=%08x/%08x get=%08x)\n",
++			  tag, s, reply, pre_msg, msg, get);
++		ret = -ETIMEDOUT;
++	}
++
++	nvkm_kmap(pmu->super_surface);
++	rstat = nvkm_ro32(pmu->super_surface, o + 0x18);
++	reply = nvkm_ro32(pmu->super_surface, o + 0x20);
++	rbody0 = nvkm_ro32(pmu->super_surface, o + 0x24);
++	nvkm_done(pmu->super_surface);
++	ctl = nvkm_falcon_rd32(falcon, 0x100);
++	nvkm_debug(subdev,
++		   "PMU RPC %s slot %u ctl %08x put %08x stat %08x time %u body0 %08x fault %08x\n",
++		   tag, s, ctl, nvkm_falcon_rd32(falcon, 0x4a4),
++		   rstat, reply, rbody0, nvkm_falcon_rd32(falcon, 0x16c));
++	if (ctl & 0x10) {
++		u32 pc[8];
++		u32 hctl = nvkm_falcon_rd32(falcon, 0x148);
++		int i;
++
++		for (i = 0; i < 8; i++) {
++			nvkm_falcon_wr32(falcon, 0x148, i);
++			pc[i] = nvkm_falcon_rd32(falcon, 0x14c);
++		}
++		nvkm_falcon_wr32(falcon, 0x148, hctl);
++		nvkm_warn(subdev,
++			  "PMU RPC %s halted pc %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			  tag, hctl, pc[0], pc[1], pc[2], pc[3],
++			  pc[4], pc[5], pc[6], pc[7]);
++		ret = -EIO;
++	}
++	if (ctl_out)
++		*ctl_out = ctl;
++	return ret;
++}
++
++static bool
++gp102_pmu_alive_locked(struct gp102_pmu *pmu)
++{
++	return pmu && pmu->super_surface && pmu->base.falcon.user == &pmu->base.subdev &&
++	       !(nvkm_falcon_rd32(&pmu->base.falcon, NV_PFALCON_FALCON_CPUCTL) & 0x10);
++}
++
++bool
++gp102_pmu_is_alive(struct nvkm_pmu *base)
++{
++	struct gp102_pmu *pmu;
++
++	if (!base || base->func != &gp102_pmu_func)
++		return false;
++	pmu = gp102_pmu(base);
++	return !READ_ONCE(pmu->stopping) && gp102_pmu_alive_locked(pmu);
++}
++
++/* Pascal AVFS NAFLL domains: up to 6 GPCs (filtered by active fuse mask) + SYS + XBAR */
++static int
++gp102_collect_naflls(struct nvkm_device *device, u32 bases[8], int *ngpc_out)
++{
++	u32 gpc_mask = gp102_active_gpc_mask(device);
++	int g, n = 0;
++
++	for (g = 0; g < 6; g++) {
++		if (gpc_mask & BIT(g))
++			bases[n++] = 0x001e0200 + g * 0x400;
++	}
++	if (ngpc_out)
++		*ngpc_out = n;
++	bases[n++] = 0x00136e00; /* SYS (has ADC) */
++	bases[n++] = 0x00136400; /* XBAR (shares SYS ADC) */
++	return n;
++}
++
++int
++gp102_pmu_acr_bootstrap(struct nvkm_pmu *base, u32 falcon_id)
++{
++	struct gp102_pmu *pmu;
++	struct nvkm_subdev *subdev;
++	struct nvkm_device *device;
++	u32 pkt[16] = {};
++	u32 bases[8], saved_nafll[8];
++	bool clamped = false;
++	u32 s, ctl = 0, o, st = 0;
++	int g, n, ret;
++
++	if (!gp102_pmu_is_alive(base))
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++	subdev = &base->subdev;
++	device = subdev->device;
++	n = gp102_collect_naflls(device, bases, NULL);
++
++	mutex_lock(&pmu->lock);
++	if (!gp102_pmu_alive_locked(pmu)) {
++		mutex_unlock(&pmu->lock);
++		return -ENODEV;
++	}
++	/* Temporarily clamp boosted NAFLLs (SW_OVERRIDE or VR) to 607 MHz during
++	 * GR falcon ACR bootstrap (FECS/GPCCS reset faults if GPC is at P0).
++	 */
++	for (g = 0; g < n; g++) {
++		u32 reg = bases[g] + 0x58;
++
++		saved_nafll[g] = nvkm_rd32(device, reg);
++		if ((saved_nafll[g] & 0x30000000) != 0 &&
++		    ((saved_nafll[g] >> 4) & 0x1ff) > 0x30) {
++			nvkm_wr32(device, reg, 0x3020030d);
++			clamped = true;
++		}
++	}
++	if (clamped)
++		usleep_range(50, 100);
++
++	s = gp102_pmu_cur_seq(pmu);
++	o = 0x8200 + s * 0x800;
++	pkt[0] = s;
++	pkt[1] = 0x30;
++	pkt[2] = 0x00010c0a | (((s + 1) & 0xff) << 24);
++	pkt[3] = 0;
++	pkt[4] = 0x14;
++	pkt[5] = 0x00020a00; /* unit 0x0a (ACR), func 0x02 (BOOTSTRAP_FALCON) */
++	pkt[6] = 0;
++	pkt[9] = falcon_id;
++	pkt[10] = 1; /* bReset = 1 */
++	ret = gp102_pmu_post(pmu, s, pkt, 16, "ACR_BOOT", &ctl);
++	if (!ret) {
++		nvkm_kmap(pmu->super_surface);
++		st = nvkm_ro32(pmu->super_surface, o + 0x18);
++		nvkm_done(pmu->super_surface);
++		if (st & 0xff00)
++			ret = -EIO;
++	}
++
++	if (clamped) {
++		for (g = 0; g < n; g++)
++			nvkm_wr32(device, bases[g] + 0x58, saved_nafll[g]);
++	}
++	mutex_unlock(&pmu->lock);
++
++	nvkm_debug(subdev, "PMU ACR_BOOT id=%u ctl=%08x stat=%08x clamped=%d ret=%d\n",
++		   falcon_id, ctl, st, clamped, ret);
++	return ret;
++}
++
++static int
++gp102_pmu_boot_late(struct nvkm_pmu *base)
++{
++	struct gp102_pmu *pmu = gp102_pmu(base);
++	struct nvkm_subdev *subdev = &base->subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_falcon *falcon = &base->falcon;
++	u64 ss_addr;
++	int ret, a;
++
++	if (!pmu->super_surface) {
++		ret = nvkm_memory_new(device, NVKM_MEM_TARGET_INST,
++				      GP102_PMU_SUPER_SURFACE_SIZE, 0x1000, true, &pmu->super_surface);
++		if (ret) {
++			nvkm_error(subdev, "PMU LS boot: super-surface %d\n", ret);
++			return ret;
++		}
++	}
++	pmu->boot_ref = nvkm_rd32(device, 0x132024);
++	pmu->boot_vid1 = nvkm_rd32(device, 0x020344);
++	WRITE_ONCE(pmu->stopping, false);
++	ss_addr = nvkm_memory_addr(pmu->super_surface);
++
++	ret = nvkm_falcon_get(falcon, subdev);
++	if (ret) {
++		nvkm_error(subdev, "PMU LS get %d\n", ret);
++		return ret;
++	}
++
++	nvkm_debug(subdev, "PMU LS pre-start SCTL=%08x CPUCTL=%08x BOOTVEC=%08x\n",
++		   nvkm_falcon_rd32(falcon, 0x240), nvkm_falcon_rd32(falcon, 0x100),
++		   nvkm_falcon_rd32(falcon, 0x104));
++
++	{
++		u32 args[] = {
++			0x202fbf00, 0x00000000, 0x00000000, 0x00000000,
++			0x00000000, 0x00000000, 0x00000000, lower_32_bits(ss_addr),
++			upper_32_bits(ss_addr), 0x40000000, 0x00000004, 0x00000000,
++		};
++		nvkm_falcon_wr32(falcon, 0x1c0, 0x01000000 | 0xffd0);
++		for (a = 0; a < ARRAY_SIZE(args); a++)
++			nvkm_falcon_wr32(falcon, 0x1c4, args[a]);
++	}
++
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_IRQMCLR, 0xffffffff);
++	nvkm_falcon_wr32(falcon, NV_PPWR_FALCON_ENGINE, 0);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_MAILBOX0, 0);
++	nvkm_falcon_wr32(falcon, 0x134, 0x00020008);
++	nvkm_falcon_wr32(falcon, 0xa74, 0);
++	nvkm_falcon_wr32(falcon, NV_PPWR_FBIF_CG1, 0);
++	nvkm_falcon_wr32(falcon, 0xa70, 0x45);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_IRQDEST, 0xff81ff52);
++	nvkm_falcon_wr32(falcon, 0x010, 0x40); /* enable SWGEN0 (MSGQ) IRQ */
++	nvkm_falcon_wr32(falcon, NV_PPWR_FBIF_TRANSCFG(0), 4);
++	nvkm_falcon_wr32(falcon, NV_PPWR_FBIF_TRANSCFG(1), 0);
++	nvkm_falcon_wr32(falcon, NV_PPWR_FBIF_TRANSCFG(2), 4);
++	nvkm_falcon_wr32(falcon, NV_PPWR_FBIF_TRANSCFG(3), 5);
++	nvkm_falcon_wr32(falcon, NV_PPWR_FBIF_TRANSCFG(4), 6);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_ITFEN, 0x5);
++	nvkm_falcon_wr32(falcon, 0x090, 0x00010040);
++	gm200_pmu_flcn_bind_inst(falcon, 0, ss_addr);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_CHANNEL_TRIGGER, 2);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_IRQSCLR, 8);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_BOOTVEC, 0x5e00);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_CPUCTL, 0x52);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_CPUCTL_ALIAS, 2);
++	nvkm_falcon_wr32(falcon, NV_PFALCON_FALCON_OS, pmu->os_ver);
++	msleep(50);
++	nvkm_debug(subdev,
++		   "PMU LS START sctl %08x ctl %08x msg %08x put %08x get %08x fault %08x\n",
++		   nvkm_falcon_rd32(falcon, 0x240),
++		   nvkm_falcon_rd32(falcon, 0x100),
++		   nvkm_falcon_rd32(falcon, 0x4c8),
++		   nvkm_falcon_rd32(falcon, 0x4a4),
++		   nvkm_falcon_rd32(falcon, 0x4cc),
++		   nvkm_falcon_rd32(falcon, 0x16c));
++	{
++		u32 msg = nvkm_falcon_rd32(falcon, 0x4c8);
++		u32 get = nvkm_falcon_rd32(falcon, 0x4cc);
++
++		if (msg != get) {
++			nvkm_falcon_wr32(falcon, 0x4cc, msg);
++			nvkm_falcon_wr32(falcon, 0x004, 0x40);
++		}
++		msleep(20);
++	}
++	pmu_wr_dmem(falcon, 0xffd0, 0x002fbf00);
++	mutex_lock(&pmu->lock);
++	pmu->ls_seq = 0;
++	{
++		u32 pkt[16] = {};
++		u32 s = gp102_pmu_cur_seq(pmu);
++
++		pkt[0] = s;
++		pkt[1] = 0x30;
++		pkt[2] = 0x00010c0a | (((s + 1) & 0xff) << 24);
++		pkt[4] = 0x14;
++		pkt[5] = 0x00000a00; /* unit 0x0a (ACR), func 0x00 (INIT_WPR_REGION) */
++		pkt[9] = 1; /* wprRegionId = 1 */
++		pkt[10] = 0; /* wprOffset = 0 */
++		gp102_pmu_post(pmu, s, pkt, 16, "ACR_WPR", NULL);
++	}
++	/* Initialize PMU LOGGER (Unit 0x04, func 0x00) with a 16 KiB scratch
++	 * buffer at super_surface + GP102_PMU_R580_SS_OFFSET_LOGGER (dmaIdx = 2,
++	 * non-WPR) so PMGR/PERF logging never hits the WPR DMA guard on dmaIdx 0.
++	 */
++	{
++		u32 pkt[28] = {};
++		u32 s = gp102_pmu_cur_seq(pmu);
++		u64 log_addr = ss_addr + GP102_PMU_R580_SS_OFFSET_LOGGER;
++
++		pkt[0] = s;
++		pkt[1] = 0x60;
++		pkt[2] = 0x00010c04 | (((s + 1) & 0xff) << 24);
++		pkt[4] = 0x14;
++		pkt[5] = 0x00000400; /* unit 0x04 (LOGGER), func 0x00 (INIT) */
++		pkt[10] = lower_32_bits(log_addr);
++		pkt[11] = upper_32_bits(log_addr);
++		pkt[12] = 0x40004000; /* dmaIdx = 2 (non-WPR), size = 16 KiB */
++		pkt[13] = 0x00000000; /* seg 0: id = 0 */
++		pkt[14] = 0x00000000; /* seg 0: offset = 0 */
++		pkt[15] = 0x00002000; /* seg 0: size = 8 KiB */
++		pkt[17] = 0x00000001; /* seg 1: id = 1 */
++		pkt[18] = 0x00002000; /* seg 1: offset = 8 KiB */
++		pkt[19] = 0x00002000; /* seg 1: size = 8 KiB */
++		gp102_pmu_post(pmu, s, pkt, 28, "LOGGER_INIT", NULL);
++	}
++	mutex_unlock(&pmu->lock);
++	return 0;
++}
++
++static void
++gp102_pmu_intr(struct nvkm_pmu *base)
++{
++	struct gp102_pmu *pmu = gp102_pmu(base);
++	struct nvkm_falcon *falcon = &base->falcon;
++	u32 stat;
++
++	if (falcon->user != &base->subdev)
++		return;
++
++	stat = nvkm_falcon_rd32(falcon, 0x008) & nvkm_falcon_rd32(falcon, 0x018);
++	if (stat & 0x40) {
++		nvkm_falcon_wr32(falcon, 0x004, 0x40);
++		complete(&pmu->msg_done);
++		if (!READ_ONCE(pmu->stopping))
++			schedule_work(&pmu->msg_work);
++	}
++}
++
++static void
++gp102_pmu_fini(struct nvkm_pmu *base)
++{
++	struct gp102_pmu *pmu = gp102_pmu(base);
++	struct nvkm_subdev *subdev = &base->subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_falcon *falcon = &base->falcon;
++	int g;
++
++	WRITE_ONCE(pmu->stopping, true);
++	cancel_work_sync(&pmu->msg_work);
++
++	if (falcon->user != subdev)
++		return;
++
++	/* 1. Restore active GPC/SYS/XBAR NAFLLs to 607 MHz before lowering MCLK/voltage. */
++	mutex_lock(&pmu->lock);
++	{
++		u32 bases[8];
++		int n = gp102_collect_naflls(device, bases, NULL);
++
++		for (g = 0; g < n; g++) {
++			u32 v = nvkm_rd32(device, bases[g] + 0x58);
++
++			if ((v & 0x30000000) != 0 && ((v >> 4) & 0x1ff) > 0x30) {
++				nvkm_wr32(device, bases[g] + 0x54, 0x000a0000);
++				nvkm_wr32(device, bases[g] + 0x58, 0x3020030d);
++			}
++		}
++	}
++	mutex_unlock(&pmu->lock);
++
++	if (pmu->super_surface && !(nvkm_falcon_rd32(falcon, 0x100) & 0x10)) {
++		u32 plm_before, plm_after;
++
++
++
++		/* 3b. Unload PMU PMGR, PERF, FAN & THERM policies cleanly before DETACH. */
++		mutex_lock(&pmu->lock);
++
++		/* 4. Send PMU_UNIT_CMDMGMT (0x0f) DETACH (0x01) so PMU sets
++		 * NV_PPWR_FALCON_RESET_PRIV_LEVEL_MASK (0x10a3c4) bit 4, allowing
++		 * Level-0 host reset via 0x10a3c0 and ACR ucode_unload.bin execution.
++		 */
++		plm_before = nvkm_falcon_rd32(falcon, 0x3c4);
++		{
++			u32 pkt[16] = {};
++			u32 s = gp102_pmu_cur_seq(pmu);
++
++			pkt[0] = s;
++			pkt[1] = 0x30;
++			pkt[2] = 0x00010c0f | (((s + 1) & 0xff) << 24);
++			pkt[3] = 0;
++			pkt[4] = 0x14;
++			pkt[5] = 0x00010f00; /* unit 0x0f (CMDMGMT), func 0x01 (DETACH) */
++			gp102_pmu_post(pmu, s, pkt, 16, "DETACH", NULL);
++		}
++		plm_after = nvkm_falcon_rd32(falcon, 0x3c4);
++		gm200_flcn_disable(falcon);
++		nvkm_debug(subdev, "PMU fini: plm %08x->%08x sctl=%08x ref=%08x vid1=%08x\n",
++			   plm_before, plm_after, nvkm_falcon_rd32(falcon, 0x240),
++			   nvkm_rd32(device, 0x132024), nvkm_rd32(device, 0x020344));
++		pmu->ls_seq = 0;
++		nvkm_falcon_put(falcon, subdev);
++		mutex_unlock(&pmu->lock);
++		return;
++	}
++
++	mutex_lock(&pmu->lock);
++	gm200_flcn_disable(falcon);
++	pmu->ls_seq = 0;
++	nvkm_falcon_put(falcon, subdev);
++	mutex_unlock(&pmu->lock);
++}
++
++static void
++gp102_pmu_dtor(struct nvkm_pmu *base)
++{
++	struct gp102_pmu *pmu = gp102_pmu(base);
++
++	nvkm_memory_unref(&pmu->super_surface);
++	mutex_destroy(&pmu->lock);
++}
++
++MODULE_FIRMWARE("nvidia/gp104/pmu/desc-580.bin");
++MODULE_FIRMWARE("nvidia/gp104/pmu/image-580.bin");
++MODULE_FIRMWARE("nvidia/gp104/pmu/sig-580.bin");
++
+ static const struct nvkm_pmu_fwif
+ gp102_pmu_fwif[] = {
+-	{ -1, gm200_pmu_nofw, &gp102_pmu },
++	{ 580, gp102_pmu_load, &gp102_pmu_func, &gp102_pmu_acr },
++	{  -1, gm200_pmu_nofw, &gp102_pmu_nofw_func },
+ 	{}
+ };
+ 
+@@ -56,8 +786,18 @@ int
+ gp102_pmu_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 	      struct nvkm_pmu **ppmu)
+ {
++	struct gp102_pmu *pmu;
++
+ 	if (nvkm_gsp_rm(device->gsp))
+ 		return -ENODEV;
+ 
+-	return nvkm_pmu_new_(gp102_pmu_fwif, device, type, inst, ppmu);
++	pmu = kzalloc(sizeof(*pmu), GFP_KERNEL);
++	if (!pmu)
++		return -ENOMEM;
++
++	mutex_init(&pmu->lock);
++	init_completion(&pmu->msg_done);
++	INIT_WORK(&pmu->msg_work, gp102_pmu_msg_work);
++	*ppmu = &pmu->base;
++	return nvkm_pmu_ctor(gp102_pmu_fwif, device, type, inst, &pmu->base);
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+new file mode 100644
+index 0000000..3cb70f7
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -0,0 +1,114 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef __NVKM_PMU_GP102_H__
++#define __NVKM_PMU_GP102_H__
++#include "priv.h"
++
++#include <core/memory.h>
++#include <linux/completion.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++
++#define gp102_pmu(p) container_of((p), struct gp102_pmu, base)
++
++/* Named Falcon / FBIF / BAR0 offsets and PMU SEQ opcodes */
++#define NV_PFALCON_FALCON_IRQSCLR       0x004
++#define NV_PFALCON_FALCON_IRQMCLR       0x014
++#define NV_PFALCON_FALCON_IRQDEST       0x01c
++#define NV_PFALCON_FALCON_MAILBOX0      0x040
++#define NV_PFALCON_FALCON_ITFEN         0x048
++#define NV_PFALCON_CHANNEL_TRIGGER      0x058
++#define NV_PFALCON_FALCON_OS            0x080
++#define NV_PFALCON_FALCON_CPUCTL        0x100
++#define NV_PFALCON_FALCON_BOOTVEC       0x104
++#define NV_PFALCON_FALCON_CPUCTL_ALIAS  0x130
++#define NV_PFALCON_FALCON_DMEMC0        0x1c0
++#define NV_PFALCON_FALCON_DMEMD0        0x1c4
++#define NV_PFALCON_FALCON_SCTL          0x240
++#define NV_PPWR_FALCON_ENGINE           0x3c0
++#define NV_PPWR_FALCON_RESET_PRIV_LEVEL_MASK 0x3c4
++#define NV_PPWR_FBIF_TRANSCFG(i)        (0xe00 + (i) * 4)
++#define NV_PPWR_FBIF_CG1                0xe74
++
++#define NV_PMGR_GPIO_OUTPUT_CNTL_TRIGGER 0x0000d604
++#define NV_PMGR_GPIO_OUTPUT_CNTL(i)     (0x0000d610 + (i) * 4)
++#define NV_THERM_VID0_PWM               0x00020340
++#define NV_THERM_VID1_PWM               0x00020344
++#define NV_FUSE_STATUS_OPT_GPC          0x00021c1c
++#define NV_FUSE_STATUS_OPT_FBIO         0x00021c14
++#define NV_PTOP_SCAL_NUM_GPCS           0x00022430
++#define NV_PTOP_SCAL_NUM_FBPAS          0x0002243c
++#define NV_UFLUSH_FB_FLUSH              0x00070000
++#define NV_THERM_FAN_PWM_PERIOD         0x0010eb20
++#define NV_THERM_FAN_PWM_DUTY           0x0010eb24
++
++#define GP102_PMU_SUPER_SURFACE_SIZE             0x00280000 /* 2.5 MiB (highest offset ~0x207400) */
++#define GP102_PMU_R580_OS_VER           0x02498436
++
++/*
++ * GP104 R580 PMU super-surface layout (os_ver 0x02498436).
++ * These byte offsets are relative to the base of the PMU instance
++ * allocation. The firmware uses them to find configuration and data buffers.
++ */
++#define GP102_PMU_R580_SS_OFFSET_FBQ_MSGQ	0x010200
++#define GP102_PMU_FBQ_MSGQ_SLOTS		16
++#define GP102_PMU_FBQ_MSGQ_ELEM_SIZE		0x40
++#define GP102_PMU_MSG_FLAG_EVENT		0x04
++
++#define GP102_PMU_R580_SS_OFFSET_FAN_COOLER	0x010650
++#define GP102_PMU_R580_SS_OFFSET_FAN_POLICY	0x011060
++#define GP102_PMU_R580_SS_OFFSET_PWR_DEVICE	0x0132b0
++#define GP102_PMU_R580_SS_OFFSET_PWR_EQUATION	0x01b0d0
++#define GP102_PMU_R580_SS_OFFSET_I2C_DEVICE	0x01b6e0
++#define GP102_PMU_R580_SS_OFFSET_I2C_RX_QUEUE	0x01b8f0
++#define GP102_PMU_R580_SS_OFFSET_PWR_POLICY	0x01bcf0
++#define GP102_PMU_R580_SS_OFFSET_PWR_POLICY_RELATIONSHIP	0x01f990
++#define GP102_PMU_R580_SS_OFFSET_PWR_VIOLATION	0x01ffa0
++#define GP102_PMU_R580_SS_OFFSET_PWR_CHANNEL	0x0203b0
++#define GP102_PMU_R580_SS_OFFSET_PWR_CHRELATIONSHIP	0x022de0
++#define GP102_PMU_R580_SS_OFFSET_THERM_CHANNEL	0x0394b0
++#define GP102_PMU_R580_SS_OFFSET_THERM_DEVICE	0x03c4b0
++#define GP102_PMU_R580_SS_OFFSET_THERM_POLICY	0x03cae0
++#define GP102_PMU_R580_SS_OFFSET_CLK_VIN_DEVICE	0x079500
++#define GP102_PMU_R580_SS_OFFSET_CLK_DOMAIN	0x079d30
++#define GP102_PMU_R580_SS_OFFSET_CLK_FREQ_CONTROLLER	0x07cfa0
++#define GP102_PMU_R580_SS_OFFSET_CLK_FLL_DEVICE	0x07ebc0
++#define GP102_PMU_R580_SS_OFFSET_CLK_PROG	0x07f3f0
++#define GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT	0x08a370
++#define GP102_PMU_R580_SS_OFFSET_CLK_VF_POINT_STATUS	0x0b8c50
++#define GP102_PMU_R580_SS_OFFSET_VFE_EQU	0x15a2a0
++#define GP102_PMU_R580_SS_OFFSET_VFE_VAR	0x1a23b0
++#define GP102_PMU_R580_SS_OFFSET_VPSTATE	0x1c0200
++#define GP102_PMU_R580_SS_OFFSET_PSTATE	0x1d1130
++#define GP102_PMU_R580_SS_OFFSET_VOLT_DEVICE	0x1e4b50
++#define GP102_PMU_R580_SS_OFFSET_VOLT_POLICY	0x1e5360
++#define GP102_PMU_R580_SS_OFFSET_VOLT_RAIL	0x1e5770
++#define GP102_PMU_R580_SS_OFFSET_SEQ_LOAD	0x206f60
++#define GP102_PMU_R580_SS_OFFSET_LOGGER	0x260000
++
++#define SEQ_OP_FB_STOP                  0x00030020
++#define SEQ_OP_WAIT_NS                  0x00020013
++#define SEQ_OP_END                      0x00020016
++#define SEQ_OP_WR_BURST(npairs)         (((1 + 2 * (npairs)) << 16) | 0x21)
++
++struct gp102_pmu {
++	struct nvkm_pmu base;
++	struct mutex lock;
++	struct nvkm_memory *super_surface;
++	struct completion msg_done;
++	u32 os_ver;
++	u32 ls_seq;
++	bool stopping;
++	struct work_struct msg_work;
++	u32 last_event_hdr;
++	u32 last_event_w2;
++	u32 last_event_w3;
++	u32 last_event_w4;
++	u32 boot_ref;
++	u32 boot_vid1;
++};
++
++
++#endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/priv.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/priv.h
+index 2d0a8fa..e31e508 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/priv.h
+@@ -23,6 +23,8 @@ struct nvkm_pmu_func {
+ 	bool (*enabled)(struct nvkm_pmu *);
+ 	void (*reset)(struct nvkm_pmu *);
+ 	int (*init)(struct nvkm_pmu *);
++	int (*boot_late)(struct nvkm_pmu *pmu);
++	void (*dtor)(struct nvkm_pmu *pmu);
+ 	void (*fini)(struct nvkm_pmu *);
+ 	void (*intr)(struct nvkm_pmu *);
+ 	int (*send)(struct nvkm_pmu *, u32 reply[2], u32 process,
+-- 
+2.47.3
+

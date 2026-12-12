@@ -1,0 +1,880 @@
+From 5e198b4796e29328fc5e3ea36cd76627676bcb85 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:58 +1300
+Subject: [PATCH 14/41] drm/nouveau/pmu/gp102: add PMU THERM_POLICY and
+ FAN_COOLER/FAN_POLICY support
+
+Build and upload VBIOS THERM_DEVICE, THERM_CHANNEL, THERM_POLICY,
+FAN_COOLER, and FAN_POLICY objects (supporting up to 8 coolers/policies)
+into the R580 PMU SuperSurface during late boot, and unload FAN/THERM
+cleanly on teardown.
+
+Also add gp102_pmu_fan_set_manual() for asynchronous manual PWM duty
+override via FAN_COOLER_SET and track fan_inited so higher-clock boost
+paths can fail closed if PMU fan control failed to initialize.
+---
+ include/nvkm/subdev/pmu.h     |   1 +
+ nvkm/subdev/pmu/Kbuild        |   1 +
+ nvkm/subdev/pmu/gp102.c       |  75 +++-
+ nvkm/subdev/pmu/gp102.h       |  20 ++
+ nvkm/subdev/pmu/gp102_therm.c | 645 ++++++++++++++++++++++++++++++++++
+ 5 files changed, 738 insertions(+), 4 deletions(-)
+ create mode 100644 nvkm/subdev/pmu/gp102_therm.c
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index 3defb2c..72786c7 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -70,4 +70,5 @@ void nvkm_memx_train(struct nvkm_memx *);
+ int  nvkm_memx_train_result(struct nvkm_pmu *, u32 *, int);
+ void nvkm_memx_block(struct nvkm_memx *);
+ void nvkm_memx_unblock(struct nvkm_memx *);
++int gp102_pmu_fan_set_manual(struct nvkm_pmu *pmu, bool manual, u32 pct);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
+index eafc932..cc6a198 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
+@@ -12,4 +12,5 @@ nvkm-y += nvkm/subdev/pmu/gm107.o
+ nvkm-y += nvkm/subdev/pmu/gm200.o
+ nvkm-y += nvkm/subdev/pmu/gm20b.o
+ nvkm-y += nvkm/subdev/pmu/gp102.o
++nvkm-y += nvkm/subdev/pmu/gp102_therm.o
+ nvkm-y += nvkm/subdev/pmu/gp10b.o
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index 547b90e..7206f5c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -211,7 +211,7 @@ gp102_active_gpc_mask(struct nvkm_device *device)
+ 	return mask ?: 0x1;
+ }
+ 
+-static u32
++u32
+ gp102_pmu_cur_seq(struct gp102_pmu *pmu)
+ {
+ 	return pmu->ls_seq & 0xf;
+@@ -311,8 +311,6 @@ gp102_pmu_msgq_drain_locked(struct gp102_pmu *pmu, u8 want_seq, bool *got_reply)
+ 	return n;
+ }
+ 
+-static bool gp102_pmu_alive_locked(struct gp102_pmu *pmu);
+-
+ static void
+ gp102_pmu_msg_work(struct work_struct *work)
+ {
+@@ -429,7 +427,44 @@ gp102_pmu_post(struct gp102_pmu *pmu, u32 s, const u32 *pkt, int nw,
+ 	return ret;
+ }
+ 
+-static bool
++int
++gp102_pmu_step(struct gp102_pmu *pmu, u32 *seq, u32 *ctl, u32 hint, u32 cmd,
++	       u32 at14, u32 tail, u32 at28, u32 at2c, const char *tag)
++{
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	u32 pkt[12];
++	u32 s;
++	int ret;
++
++	*ctl = nvkm_falcon_rd32(falcon, 0x100);
++	if (*ctl & 0x10)
++		return -EIO;
++	s = gp102_pmu_cur_seq(pmu);
++	if (s == *seq) {
++		nvkm_warn(subdev, "PMU RPC %s cursor still %u\n", tag, s);
++		return -EIO;
++	}
++	pkt[0] = s;
++	pkt[1] = hint;
++	pkt[2] = cmd | (((s + 1) & 0xff) << 24);
++	pkt[3] = 0;
++	pkt[4] = 0x14;
++	pkt[5] = at14;
++	pkt[6] = 0x1b;
++	pkt[7] = 0;
++	pkt[8] = 0;
++	pkt[9] = tail;
++	pkt[10] = at28;
++	pkt[11] = at2c;
++	ret = gp102_pmu_post(pmu, s, pkt, 12, tag, ctl);
++	if (ret)
++		return ret;
++	*seq = s;
++	return 0;
++}
++
++bool
+ gp102_pmu_alive_locked(struct gp102_pmu *pmu)
+ {
+ 	return pmu && pmu->super_surface && pmu->base.falcon.user == &pmu->base.subdev &&
+@@ -465,6 +500,15 @@ gp102_collect_naflls(struct nvkm_device *device, u32 bases[8], int *ngpc_out)
+ 	return n;
+ }
+ 
++void
++gp102_pmu_mem_zero(struct nvkm_memory *ss, u32 off, u32 bytes)
++{
++	u32 i;
++
++	for (i = 0; i < bytes; i += 4)
++		nvkm_wo32(ss, off + i, 0);
++}
++
+ int
+ gp102_pmu_acr_bootstrap(struct nvkm_pmu *base, u32 falcon_id)
+ {
+@@ -665,6 +709,16 @@ gp102_pmu_boot_late(struct nvkm_pmu *base)
+ 		gp102_pmu_post(pmu, s, pkt, 28, "LOGGER_INIT", NULL);
+ 	}
+ 	mutex_unlock(&pmu->lock);
++	pmu->fan_inited = false;
++	gp102_pmu_fan_init(pmu);
++	if (pmu->fan_inited && device->clk && device->clk->state_nr > 0) {
++		struct nvkm_clk *clk = device->clk;
++		int ustate = clk->pwrsrc ? READ_ONCE(clk->ustate_ac) :
++					   READ_ONCE(clk->ustate_dc);
++
++		if (ustate >= 0)
++			nvkm_clk_pwrsrc(device);
++	}
+ 	return 0;
+ }
+ 
+@@ -697,6 +751,7 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 	int g;
+ 
+ 	WRITE_ONCE(pmu->stopping, true);
++	cancel_work_sync(&pmu->fan_work);
+ 	cancel_work_sync(&pmu->msg_work);
+ 
+ 	if (falcon->user != subdev)
+@@ -726,6 +781,16 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 
+ 		/* 3b. Unload PMU PMGR, PERF, FAN & THERM policies cleanly before DETACH. */
+ 		mutex_lock(&pmu->lock);
++		if (pmu->fan_inited) {
++			u32 fctl, fseq;
++
++			fseq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++			gp102_pmu_step(pmu, &fseq, &fctl, 0x28, 0x00010c12, 0x00011200,
++				       0, 0, 0, "FAN_UNLOAD");
++			gp102_pmu_step(pmu, &fseq, &fctl, 0x28, 0x00010c14, 0x00041400,
++				       0, 0, 0, "THERM_UNLOAD");
++			pmu->fan_inited = false;
++		}
+ 
+ 		/* 4. Send PMU_UNIT_CMDMGMT (0x0f) DETACH (0x01) so PMU sets
+ 		 * NV_PPWR_FALCON_RESET_PRIV_LEVEL_MASK (0x10a3c4) bit 4, allowing
+@@ -796,7 +861,9 @@ gp102_pmu_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&pmu->lock);
++	spin_lock_init(&pmu->fan_lock);
+ 	init_completion(&pmu->msg_done);
++	INIT_WORK(&pmu->fan_work, gp102_pmu_fan_work);
+ 	INIT_WORK(&pmu->msg_work, gp102_pmu_msg_work);
+ 	*ppmu = &pmu->base;
+ 	return nvkm_pmu_ctor(gp102_pmu_fwif, device, type, inst, &pmu->base);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index 3cb70f7..a1e3bb8 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -93,6 +93,10 @@
+ #define SEQ_OP_END                      0x00020016
+ #define SEQ_OP_WR_BURST(npairs)         (((1 + 2 * (npairs)) << 16) | 0x21)
+ 
++#define GP102_MAX_FAN_COOLERS		8
++#define GP102_MAX_FAN_POLICIES		8
++#define GP102_FAN_COOLER_WORDS		(4 + GP102_MAX_FAN_COOLERS * 20)
++#define GP102_FAN_POLICY_WORDS		(4 + GP102_MAX_FAN_POLICIES * 28)
+ struct gp102_pmu {
+ 	struct nvkm_pmu base;
+ 	struct mutex lock;
+@@ -100,15 +104,31 @@ struct gp102_pmu {
+ 	struct completion msg_done;
+ 	u32 os_ver;
+ 	u32 ls_seq;
++	bool fan_inited;
+ 	bool stopping;
++	spinlock_t fan_lock;
++	struct work_struct fan_work;
+ 	struct work_struct msg_work;
+ 	u32 last_event_hdr;
+ 	u32 last_event_w2;
+ 	u32 last_event_w3;
+ 	u32 last_event_w4;
++	bool fan_manual;
++	u32 fan_manual_pct;
++	u32 fan_cooler_base[GP102_FAN_COOLER_WORDS];
+ 	u32 boot_ref;
+ 	u32 boot_vid1;
+ };
+ 
++/* Core PMU RPC and SuperSurface helpers (gp102.c) */
++u32 gp102_pmu_cur_seq(struct gp102_pmu *pmu);
++bool gp102_pmu_alive_locked(struct gp102_pmu *pmu);
++int gp102_pmu_step(struct gp102_pmu *pmu, u32 *seq, u32 *ctl, u32 hint,
++		   u32 cmd, u32 hdr, u32 a0, u32 a1, u32 a2, const char *tag);
++void gp102_pmu_mem_zero(struct nvkm_memory *ss, u32 off, u32 bytes);
++
++/* Thermal and fan policy (gp102_therm.c) */
++void gp102_pmu_fan_init(struct gp102_pmu *pmu);
++void gp102_pmu_fan_work(struct work_struct *work);
+ 
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
+new file mode 100644
+index 0000000..7fe7c96
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
+@@ -0,0 +1,645 @@
++// SPDX-License-Identifier: MIT
++#include "gp102.h"
++
++#include <subdev/bios.h>
++#include <subdev/bios/bit.h>
++#include <subdev/gpio.h>
++
++static int
++gp102_fan_gpio_to_pwm_src(u8 out_hw, u8 func, u8 line)
++{
++	switch (out_hw) {
++	case 0x00:
++		if (func == DCB_GPIO_FAN || line == 16)
++			return 10; /* SCI_FAN (0x10eb10/0x10eb14) */
++		return -EINVAL;
++	case 0x5c:
++		return 2; /* PMGR_PWM0 / PMGR_FAN (0x00e114/0x00e118) */
++	case 0x5d:
++		return 4; /* THERM_VID_PWM_0 (0x020340/0x020344) */
++	case 0x5e:
++		return 5; /* THERM_VID_PWM_1 (0x020348/0x02034c) */
++	case 0x80:
++		return 3; /* THERM_PWM (0x0200d8/0x0200dc) */
++	case 0x84:
++		return 1; /* PMGR_PWM1 / PMGR_PWM (0x00e11c/0x00e120) */
++	default:
++		return -EINVAL;
++	}
++}
++
++static bool
++gp102_pmu_parse_fan_bios(struct gp102_pmu *pmu, u32 *obj_fan_cooler,
++			 u32 *obj_fan_policy)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_bios *bios = device->bios;
++	struct bit_entry bit;
++	struct dcb_gpio_func gpio;
++	u32 td = 0, fc = 0, fp = 0;
++	u32 cooler_mask;
++
++	if (!bios || bit_entry(bios, 'P', &bit) || bit.length < 0x60)
++		return true;
++
++	/* Validate BIT 'P' + 0x14: THERM_DEVICE v1.0 (only internal GPU sensor supported) */
++	td = nvbios_rd32(bios, bit.offset + 0x14);
++	if (td && nvbios_rd08(bios, td) == 0x10 &&
++	    nvbios_rd08(bios, td + 2) >= 3 && nvbios_rd08(bios, td + 3) >= 1) {
++		u8 thdr = nvbios_rd08(bios, td + 1);
++		u8 tesz = nvbios_rd08(bios, td + 2);
++		u8 tcnt = nvbios_rd08(bios, td + 3);
++		bool has_gpu = false;
++		u32 ti;
++
++		for (ti = 0; ti < tcnt; ti++) {
++			u8 ttype = nvbios_rd08(bios, td + thdr + ti * tesz);
++
++			if (!ttype)
++				continue;
++			if (ttype == 1 && ti == 0) {
++				has_gpu = true;
++				continue;
++			}
++			nvkm_warn(subdev,
++				  "unsupported VBIOS THERM_DEVICE[%u] type=%u; boost clocks disabled for thermal safety\n",
++				  ti, ttype);
++			return false;
++		}
++		if (!has_gpu) {
++			nvkm_warn(subdev,
++				  "VBIOS THERM_DEVICE missing internal GPU sensor; boost clocks disabled for thermal safety\n");
++			return false;
++		}
++	}
++
++	/* Parse BIT 'P' + 0x58: FAN_COOLER v1.0 */
++	fc = nvbios_rd32(bios, bit.offset + 0x58);
++	if (fc && nvbios_rd08(bios, fc) == 0x10 &&
++	    nvbios_rd08(bios, fc + 2) >= 20 && nvbios_rd08(bios, fc + 3) >= 1) {
++		u8 hdr = nvbios_rd08(bios, fc + 1);
++		u8 esz = nvbios_rd08(bios, fc + 2);
++		u8 cnt = nvbios_rd08(bios, fc + 3);
++		u32 active_coolers = 0, cooler_slots = 0, pwm_src_mask = 0;
++		u32 ci;
++
++		cooler_mask = 0;
++		memset(obj_fan_cooler, 0, GP102_FAN_COOLER_WORDS * sizeof(u32));
++
++		for (ci = 0; ci < cnt; ci++) {
++			u32 e = fc + hdr + ci * esz;
++			u8 type = nvbios_rd08(bios, e + 0);
++			u8 pwm_min, pwm_max, tach_func, tach_rate, pwm_func;
++			u8 gver = 0, glen = 0, out_hw = 0;
++			u16 gent, rpm_min, rpm_max, prop_gain;
++			u32 pwm_hz, clk_hz, pwm_min_fxp, pwm_max_fxp;
++			u32 tach_pin = 0, pwm_inv;
++			u32 *rec;
++			int pwm_src;
++
++			if (!type)
++				continue;
++			if (ci >= GP102_MAX_FAN_COOLERS) {
++				nvkm_warn(subdev,
++					  "VBIOS FAN_COOLER index %u exceeds max %u; boost clocks disabled for thermal safety\n",
++					  ci, GP102_MAX_FAN_COOLERS);
++				return false;
++			}
++			if (type != 1 && type != 2) {
++				nvkm_warn(subdev,
++					  "unsupported VBIOS FAN_COOLER[%u] type=%u; boost clocks disabled for thermal safety\n",
++					  ci, type);
++				return false;
++			}
++
++			pwm_min = nvbios_rd08(bios, e + 2);
++			pwm_max = nvbios_rd08(bios, e + 3);
++			tach_func = nvbios_rd08(bios, e + 4);
++			tach_rate = nvbios_rd08(bios, e + 5);
++			pwm_func = nvbios_rd08(bios, e + 10);
++			pwm_hz = nvbios_rd32(bios, e + 11) & 0x00ffffff;
++			rpm_min = nvbios_rd16(bios, e + 14);
++			rpm_max = nvbios_rd16(bios, e + 16);
++			prop_gain = nvbios_rd16(bios, e + 18);
++
++			gent = dcb_gpio_match(bios, 0, pwm_func, 0xff,
++					      &gver, &glen, &gpio);
++			if (!gent) {
++				nvkm_warn(subdev,
++					  "VBIOS FAN_COOLER[%u] missing DCB GPIO func=0x%02x; boost clocks disabled for thermal safety\n",
++					  ci, pwm_func);
++				return false;
++			}
++			if (gver >= 0x40 && glen >= 3)
++				out_hw = nvbios_rd08(bios, gent + 2);
++			pwm_src = gp102_fan_gpio_to_pwm_src(out_hw, pwm_func,
++							    gpio.line);
++			if (pwm_src < 0) {
++				nvkm_warn(subdev,
++					  "VBIOS FAN_COOLER[%u] unsupported PWM GPIO func=0x%02x pin=%u out_hw=0x%02x; boost clocks disabled for thermal safety\n",
++					  ci, pwm_func, gpio.line, out_hw);
++				return false;
++			}
++			if (pwm_src_mask & BIT(pwm_src)) {
++				nvkm_warn(subdev,
++					  "VBIOS FAN_COOLER[%u] duplicate pwmSource=%d; boost clocks disabled for thermal safety\n",
++					  ci, pwm_src);
++				return false;
++			}
++			pwm_src_mask |= BIT(pwm_src);
++			pwm_inv = !!(gpio.log[0] & 1);
++
++			rec = &obj_fan_cooler[4 + ci * 20];
++			rec[0] = type;
++
++			if (device->gpio && tach_func != 0xff &&
++			    tach_rate && rpm_max &&
++			    !nvkm_gpio_find(device->gpio, 0, tach_func, 0xff,
++					    &gpio)) {
++				tach_pin = gpio.line;
++				rec[1] = ((u32)tach_rate << 24) | BIT(16);
++				rec[2] = tach_pin;
++				rec[3] = min(rpm_min, rpm_max);
++				rec[4] = rpm_max;
++			}
++
++			pwm_min_fxp = DIV_ROUND_CLOSEST((u32)pwm_min * 65536U,
++							100U);
++			pwm_max_fxp = pwm_max ?
++				DIV_ROUND_CLOSEST((u32)pwm_max * 65536U, 100U) :
++				0x10000;
++			pwm_max_fxp = min_t(u32, pwm_max_fxp, 0x10000);
++			pwm_min_fxp = min(pwm_min_fxp, pwm_max_fxp);
++			rec[5] = pwm_min_fxp;
++			rec[6] = pwm_max_fxp;
++
++			clk_hz = (pwm_src == 4 || pwm_src == 5) ?
++				 108000000U : 27000000U;
++			rec[7] = pwm_hz ? DIV_ROUND_CLOSEST(clk_hz, pwm_hz) :
++					  0x3e8;
++
++			if (esz >= 24) {
++				u16 max_ms = nvbios_rd16(bios, e + 20);
++				u8 max_pwm = nvbios_rd08(bios, e + 23);
++
++				if (max_ms && max_pwm) {
++					u32 max_fxp = DIV_ROUND_CLOSEST(
++						(u32)max_pwm * 65536U, 100U);
++					rec[8] = 0x60;
++					rec[9] = min(max_fxp, pwm_max_fxp);
++					rec[10] = (u32)(((u64)max_ms *
++							 1000000ULL) >> 10);
++				}
++			}
++
++			rec[11] = 0; /* pwmSim */
++			rec[12] = pwm_src;
++			rec[13] = pwm_inv;
++			if (type == 2)
++				rec[14] = prop_gain;
++
++			cooler_mask |= BIT(ci);
++			cooler_slots = ci + 1;
++			active_coolers++;
++
++			nvkm_debug(subdev,
++				   "VBIOS FAN_COOLER[%u]: type=%u src=%d pwm=%u..%u%% hz=%u(period=%u) inv=%u rpm=%u..%u tach=pin%u/rate%u\n",
++				   ci, type, pwm_src, pwm_min, pwm_max, pwm_hz,
++				   rec[7], pwm_inv, rec[3], rec[4], tach_pin,
++				   rec[1] >> 24);
++		}
++
++		if (!active_coolers) {
++			nvkm_warn(subdev,
++				  "VBIOS FAN_COOLER table has no active coolers; boost clocks disabled for thermal safety\n");
++			return false;
++		}
++		obj_fan_cooler[0] = 0x0016ff01;
++		obj_fan_cooler[1] = cooler_slots;
++		obj_fan_cooler[2] = cooler_mask;
++		obj_fan_cooler[3] = 0;
++	}
++
++	cooler_mask = obj_fan_cooler[2];
++
++	/* Parse BIT 'P' + 0x5c: FAN_POLICY v1.0 */
++	fp = nvbios_rd32(bios, bit.offset + 0x5c);
++	if (fp && nvbios_rd08(bios, fp) == 0x10 &&
++	    nvbios_rd08(bios, fp + 2) >= 50 && nvbios_rd08(bios, fp + 3) >= 1) {
++		u8 phdr = nvbios_rd08(bios, fp + 1);
++		u8 pesz = nvbios_rd08(bios, fp + 2);
++		u8 pcnt = nvbios_rd08(bios, fp + 3);
++		u32 policy_mask = 0, policy_slots = 0, covered_coolers = 0;
++		u32 pi;
++
++		memset(obj_fan_policy, 0, GP102_FAN_POLICY_WORDS * sizeof(u32));
++
++		for (pi = 0; pi < pcnt; pi++) {
++			u32 e = fp + phdr + pi * pesz;
++			u8 type = nvbios_rd08(bios, e + 0);
++			u8 cooler_idx, min_pwm, max_pwm;
++			u16 sample_ms, gain_min, gain_max, gain_st, filt_pwr;
++			u16 t_delta, t_hyst, tj0, rpm0, tj2, rpm2;
++			u32 min_pwm_fxp, max_pwm_fxp;
++			u32 *rec;
++
++			if (!type)
++				continue;
++			if (pi >= GP102_MAX_FAN_POLICIES) {
++				nvkm_warn(subdev,
++					  "VBIOS FAN_POLICY index %u exceeds max %u; boost clocks disabled for thermal safety\n",
++					  pi, GP102_MAX_FAN_POLICIES);
++				return false;
++			}
++			if (type != 1) {
++				nvkm_warn(subdev,
++					  "unsupported VBIOS FAN_POLICY[%u] type=%u; boost clocks disabled for thermal safety\n",
++					  pi, type);
++				return false;
++			}
++
++			cooler_idx = nvbios_rd08(bios, e + 2);
++			if (cooler_idx >= GP102_MAX_FAN_COOLERS ||
++			    !(cooler_mask & BIT(cooler_idx))) {
++				nvkm_warn(subdev,
++					  "VBIOS FAN_POLICY[%u] references inactive cooler %u (mask=0x%x); boost clocks disabled for thermal safety\n",
++					  pi, cooler_idx, cooler_mask);
++				return false;
++			}
++
++			sample_ms = nvbios_rd16(bios, e + 3);
++			gain_min = nvbios_rd16(bios, e + 5);
++			gain_max = nvbios_rd16(bios, e + 7);
++			gain_st = nvbios_rd16(bios, e + 9);
++			filt_pwr = nvbios_rd16(bios, e + 11);
++			t_delta = nvbios_rd16(bios, e + 13);
++			t_hyst = nvbios_rd16(bios, e + 15);
++			min_pwm = nvbios_rd08(bios, e + 18);
++			max_pwm = nvbios_rd08(bios, e + 19);
++			tj0 = nvbios_rd16(bios, e + 25);
++			rpm0 = nvbios_rd16(bios, e + 27);
++			tj2 = nvbios_rd16(bios, e + 29);
++			rpm2 = nvbios_rd16(bios, e + 31);
++
++			min_pwm_fxp = DIV_ROUND_CLOSEST((u32)min_pwm * 65536U,
++							100U);
++			max_pwm_fxp = max_pwm ?
++				DIV_ROUND_CLOSEST((u32)max_pwm * 65536U, 100U) :
++				0x10000;
++
++			rec = &obj_fan_policy[4 + pi * 28];
++			rec[0] = type;
++			rec[1] = 0x0000ff00 | ((u32)cooler_idx << 16);
++			rec[2] = sample_ms ?: 200;
++			rec[3] = 0;
++			rec[4] = gain_min;
++			rec[5] = gain_max;
++			rec[6] = gain_st;
++			rec[7] = filt_pwr;
++			rec[8] = (u32)t_hyst << 3;
++			rec[9] = (u32)t_delta << 3;
++			rec[10] = (u32)tj0 << 3;
++			rec[11] = min_pwm_fxp;
++			rec[12] = rpm0;
++			rec[13] = (min_pwm_fxp & 0xffff) << 8;
++			rec[14] = (u32)rpm0 << 8;
++			if (tj2 > tj0) {
++				u32 dtj = tj2 - tj0;
++
++				if (max_pwm_fxp > min_pwm_fxp) {
++					u32 pwm_slope = DIV_ROUND_CLOSEST_ULL(
++						(u64)(max_pwm_fxp - min_pwm_fxp) *
++						32ULL, dtj);
++					rec[15] = (pwm_slope & 0xffff) << 8;
++				}
++				if (rpm2 > rpm0) {
++					rec[16] = DIV_ROUND_CLOSEST_ULL(
++						(u64)(rpm2 - rpm0) * 8192ULL,
++						dtj);
++				}
++			}
++			rec[24] = nvbios_rd08(bios, e + 49);
++
++			policy_mask |= BIT(pi);
++			policy_slots = pi + 1;
++			covered_coolers |= BIT(cooler_idx);
++
++			nvkm_debug(subdev,
++				   "VBIOS FAN_POLICY[%u]: type=%u cooler=%u sample=%ums tj=%u..%uC pwm=%u..%u%% rpm=%u..%u\n",
++				   pi, type, cooler_idx, rec[2], tj0 >> 5,
++				   tj2 >> 5, min_pwm, max_pwm, rpm0, rpm2);
++		}
++
++		if (!policy_mask) {
++			nvkm_warn(subdev,
++				  "VBIOS FAN_POLICY table has no active policies; boost clocks disabled for thermal safety\n");
++			return false;
++		}
++		if ((covered_coolers & cooler_mask) != cooler_mask) {
++			nvkm_warn(subdev,
++				  "VBIOS FAN_POLICY covers coolers 0x%x != active 0x%x; boost clocks disabled for thermal safety\n",
++				  covered_coolers, cooler_mask);
++			return false;
++		}
++		obj_fan_policy[0] = 0x0017ff01;
++		obj_fan_policy[1] = policy_slots;
++		obj_fan_policy[2] = policy_mask;
++		obj_fan_policy[3] = 1;
++	}
++	return true;
++}
++
++/* Parse VBIOS BIT 'P' + 0x50 (THERMAL_POLICY v0x10) into PMU THERM_POLICY (0x03cae0).
++ * Caller holds nvkm_kmap(pmu->super_surface). Returns true if at least one policy was built.
++ */
++static bool
++gp102_pmu_build_therm_policy(struct gp102_pmu *pmu)
++{
++	struct nvkm_bios *bios = pmu->base.subdev.device->bios;
++	struct nvkm_memory *ring = pmu->super_surface;
++	struct bit_entry bit;
++	u32 tp, mask = 0, slots = 0;
++	u8 ver, hdr, esz, cnt, gps_idx;
++	int i;
++
++	if (!bios || bit_entry(bios, 'P', &bit) || bit.length < 0x54)
++		return false;
++	tp = nvbios_rd32(bios, bit.offset + 0x50);
++	if (!tp)
++		return false;
++
++	ver = nvbios_rd08(bios, tp + 0);
++	hdr = nvbios_rd08(bios, tp + 1);
++	esz = nvbios_rd08(bios, tp + 2);
++	cnt = min_t(u8, nvbios_rd08(bios, tp + 3), 8);
++	if (ver != 0x10 || hdr < 5 || esz < 26 || !cnt)
++		return false;
++	gps_idx = nvbios_rd08(bios, tp + 4);
++
++	gp102_pmu_mem_zero(ring, GP102_PMU_R580_SS_OFFSET_THERM_POLICY, 0x50 + cnt * 0x90);
++
++	for (i = 0; i < cnt; i++) {
++		u32 e = tp + hdr + i * esz;
++		u32 dst = GP102_PMU_R580_SS_OFFSET_THERM_POLICY + 0x50 + i * 0x90;
++		u8 type = nvbios_rd08(bios, e + 0);
++		u8 ch_idx = nvbios_rd08(bios, e + 1);
++		u8 flags2 = nvbios_rd08(bios, e + 11);
++		s32 rated = (s32)(s16)nvbios_rd16(bios, e + 2) << 3;
++		s32 lmin  = (s32)(s16)nvbios_rd16(bios, e + 4) << 3;
++		s32 lmax  = (s32)(s16)nvbios_rd16(bios, e + 6) << 3;
++		u32 period_us = (u32)nvbios_rd16(bios, e + 8) * 1000U;
++		s32 d_agg = (s32)(s16)nvbios_rd16(bios, e + 16) << 3;
++		s32 d_mod = (s32)(s16)nvbios_rd16(bios, e + 18) << 3;
++		s32 d_rel = (s32)(s16)nvbios_rd16(bios, e + 20) << 3;
++		s32 d_dis = (s32)(s16)nvbios_rd16(bios, e + 22) << 3;
++		u32 hold_ms = nvbios_rd16(bios, e + 24);
++
++		if (type != 1)
++			continue;
++
++		mask |= BIT(i);
++		slots = i + 1;
++
++		nvkm_wo32(ring, dst + 0x00, 4); /* DTC_VF */
++		nvkm_wo32(ring, dst + 0x04, 0x00000100 | ch_idx);
++		nvkm_wo32(ring, dst + 0x08, (u32)rated);
++		nvkm_wo32(ring, dst + 0x0c, (u32)lmin);
++		nvkm_wo32(ring, dst + 0x10, (u32)lmax);
++		nvkm_wo32(ring, dst + 0x20, period_us);
++		nvkm_wo32(ring, dst + 0x4c, 0x00000101);
++		nvkm_wo32(ring, dst + 0x54, 0x01030000);
++		nvkm_wo32(ring, dst + 0x58, 0x0000ffff);
++		nvkm_wo32(ring, dst + 0x5c, 0x00040000 | ((u32)(rated - 8) & 0xffff));
++		nvkm_wo32(ring, dst + 0x60, (u32)(rated + d_agg));
++		nvkm_wo32(ring, dst + 0x64, (u32)(rated + d_mod));
++		nvkm_wo32(ring, dst + 0x68, (u32)(rated + d_rel));
++		nvkm_wo32(ring, dst + 0x6c, (u32)(rated + d_dis));
++		nvkm_wo32(ring, dst + 0x70, 0x00ffff00);
++		nvkm_wo32(ring, dst + 0x74, hold_ms);
++		nvkm_wo32(ring, dst + 0x78, 4U + ((flags2 >> 7) & 1U));
++	}
++	if (!mask)
++		return false;
++
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_THERM_POLICY + 0x00, 0x0024ff01);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_THERM_POLICY + 0x04, slots);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_THERM_POLICY + 0x08, mask);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_THERM_POLICY + 0x10, 0xffff00ff | ((u32)gps_idx << 8));
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_THERM_POLICY + 0x14, 0x0000ff00);
++	nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_THERM_POLICY + 0x18, 0x00000001);
++	for (i = 0; i < 5; i++)
++		nvkm_wo32(ring, GP102_PMU_R580_SS_OFFSET_THERM_POLICY + 0x3c + i * 4, 0x0000ff00);
++	return true;
++}
++
++void
++gp102_pmu_fan_init(struct gp102_pmu *pmu)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	static const u32 obj_therm_dev[12] = {
++		0x00220101, 0x00000001, 0x00000001, 0x00000000,
++		0x00000001, 0x00010000, 0x00040000, 0xffff0000,
++		0x75f1ffff, 0x02a80001, 0x00000000, 0x00000000,
++	};
++	static const u32 obj_therm_ch[36] = {
++		[0]  = 0x00230102, [1]  = 0x00000002, [2]  = 0x00000003,
++		[12] = 0x00000001, [13] = 0x01000000, [14] = 0x00010000, [15] = 0xffffd800,
++		[16] = 0x00008700,
++		[24] = 0x00000001, [25] = 0x01000001, [26] = 0x00010000, [27] = 0xffff0000,
++		[28] = 0x0000fff8, [31] = 0x00000001, [33] = 0x00000100,
++	};
++	static const u32 default_fan_cooler[24] = {
++		0x0016ff01, 0x00000001, 0x00000001, 0x00000000,
++		0x00000002, 0x02010000, 0x0000000d, 0x00000000,
++		0x00000ed8, 0x00000000, 0x00010000, 0x000003e8,
++		0x00000060, 0x00010000, 0x004a817c, 0x00000000,
++		0x0000000a, 0x00000001, 0x00000b85, 0x00000000,
++		0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	};
++	static const u32 default_fan_policy[32] = {
++		[0]  = 0x0017ff01, [1]  = 0x00000001, [2]  = 0x00000001, [3]  = 0x00000001,
++		[4]  = 0x00000001, [5]  = 0x0000ff00, [6]  = 0x000000c8, [7]  = 0x00000000,
++		[8]  = 0x00000042, [9]  = 0x0000ffbe, [10] = 0x00002b23, [11] = 0x0000010a,
++		[12] = 0x00000400, [13] = 0x00001000, [14] = 0x00003100, [15] = 0x00003333,
++		[16] = 0x00000348, [17] = 0x00333300, [18] = 0x00034800, [19] = 0x00047400,
++		[20] = 0x00004059, [28] = 0x000000ff,
++	};
++	u32 *obj_fan_policy;
++	u32 cooler_words, policy_words, ctl, seq;
++	bool has_therm_policy;
++	int i;
++
++	if (!pmu->super_surface || (nvkm_falcon_rd32(falcon, 0x100) & 0x10))
++		return;
++
++	obj_fan_policy = kcalloc(GP102_FAN_POLICY_WORDS, sizeof(u32),
++				 GFP_KERNEL);
++	if (!obj_fan_policy)
++		return;
++
++	memset(pmu->fan_cooler_base, 0, sizeof(pmu->fan_cooler_base));
++	memcpy(pmu->fan_cooler_base, default_fan_cooler,
++	       sizeof(default_fan_cooler));
++	memcpy(obj_fan_policy, default_fan_policy, sizeof(default_fan_policy));
++
++	if (!gp102_pmu_parse_fan_bios(pmu, pmu->fan_cooler_base,
++				      obj_fan_policy)) {
++		kfree(obj_fan_policy);
++		return;
++	}
++
++	cooler_words = 4 + pmu->fan_cooler_base[1] * 20;
++	policy_words = 4 + obj_fan_policy[1] * 28;
++
++	mutex_lock(&pmu->lock);
++	nvkm_kmap(pmu->super_surface);
++	for (i = 0; i < ARRAY_SIZE(obj_therm_dev); i++)
++		nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_THERM_DEVICE + i * 4, obj_therm_dev[i]);
++	for (i = 0; i < ARRAY_SIZE(obj_therm_ch); i++)
++		nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_THERM_CHANNEL + i * 4, obj_therm_ch[i]);
++	has_therm_policy = gp102_pmu_build_therm_policy(pmu);
++	for (i = 0; i < cooler_words; i++)
++		nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_FAN_COOLER + i * 4, pmu->fan_cooler_base[i]);
++	for (i = 0; i < policy_words; i++)
++		nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_FAN_POLICY + i * 4, obj_fan_policy[i]);
++	nvkm_done(pmu->super_surface);
++	kfree(obj_fan_policy);
++	nvkm_wr32(device, 0x70000, 1);
++	nvkm_rd32(device, 0x70000);
++
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x30, 0x00010c14, 0x00061400,
++			   0x00000008, 0, 0, "THERM_INIT"))
++		goto out;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x28, 0x00010c14, 0x00031400,
++			   0x0004186e, 0, 0, "THERM_HW_FAILSAFE"))
++		goto out;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x48, 0x00010c14, 0x00001400,
++			   0x00000022, 0, 0, "THERM_DEV"))
++		goto out;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x58, 0x00010c14, 0x00001400,
++			   0x00000023, 0, 0, "THERM_CH"))
++		goto out;
++	if (has_therm_policy &&
++	    gp102_pmu_step(pmu, &seq, &ctl, 0xb8, 0x00010c14, 0x00001400,
++			   0x00000024, 0, 0, "THERM_POL"))
++		goto out;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x28, 0x00010c14, 0x000a1400,
++			   0x00000001, 0, 0, "THERM_SLOWDOWN_EN"))
++		goto out;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x28, 0x00010c14, 0x00041400,
++			   0x00000001, 0, 0, "THERM_LOAD"))
++		goto out;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x78, 0x00010c12, 0x00001200,
++			   0x00000016, 0, 0, "FAN_COOLER"))
++		goto out;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x98, 0x00010c12, 0x00001200,
++			   0x00000017, 0, 0, "FAN_POLICY"))
++		goto out;
++	if (gp102_pmu_step(pmu, &seq, &ctl, 0x28, 0x00010c12, 0x00011200,
++			   0x00000001, 0, 0, "FAN_LOAD"))
++		goto out;
++
++	pmu->fan_inited = true;
++	nvkm_info(subdev, "PMU THERM/FAN initialized (%u cooler(s), pwm=%08x/%08x)\n",
++		  hweight32(pmu->fan_cooler_base[2]),
++		  nvkm_rd32(device, 0x10eb20), nvkm_rd32(device, 0x10eb24));
++out:
++	if (!pmu->fan_inited)
++		nvkm_error(subdev, "PMU THERM/FAN init failed; boost clocks disabled for thermal safety\n");
++	mutex_unlock(&pmu->lock);
++
++	if (pmu->fan_inited) {
++		unsigned long flags;
++		bool manual;
++
++		spin_lock_irqsave(&pmu->fan_lock, flags);
++		manual = pmu->fan_manual;
++		spin_unlock_irqrestore(&pmu->fan_lock, flags);
++		if (manual)
++			schedule_work(&pmu->fan_work);
++	}
++}
++
++void
++gp102_pmu_fan_work(struct work_struct *work)
++{
++	struct gp102_pmu *pmu = container_of(work, struct gp102_pmu, fan_work);
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	unsigned long flags;
++	bool manual;
++	u32 pct, fxp, cooler_slots, cooler_mask, ci, j, ctl, seq;
++	int ret;
++
++	spin_lock_irqsave(&pmu->fan_lock, flags);
++	manual = pmu->fan_manual;
++	pct = pmu->fan_manual_pct;
++	spin_unlock_irqrestore(&pmu->fan_lock, flags);
++
++	mutex_lock(&pmu->lock);
++	if (!gp102_pmu_alive_locked(pmu) || !pmu->fan_inited) {
++		mutex_unlock(&pmu->lock);
++		return;
++	}
++
++	cooler_slots = min_t(u32, pmu->fan_cooler_base[1],
++			     GP102_MAX_FAN_COOLERS);
++	cooler_mask = pmu->fan_cooler_base[2];
++	fxp = DIV_ROUND_CLOSEST(clamp_t(u32, pct, 0, 100) * 65536U, 100U);
++
++	nvkm_kmap(pmu->super_surface);
++	for (j = 0; j < 4; j++)
++		nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_FAN_COOLER + j * 4, pmu->fan_cooler_base[j]);
++	for (ci = 0; ci < cooler_slots; ci++) {
++		bool sim = manual && (cooler_mask & BIT(ci));
++		u32 base_idx = 4 + ci * 20;
++
++		for (j = 0; j < 20; j++) {
++			u32 val = pmu->fan_cooler_base[base_idx + j];
++
++			if (sim && j == 11)
++				val = fxp;      /* pwmSim (FXP16.16) */
++			else if (sim && j == 13)
++				val |= BIT(8);  /* bPwmSimActive = 1 */
++			nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_FAN_COOLER + (base_idx + j) * 4, val);
++		}
++	}
++	nvkm_done(pmu->super_surface);
++	nvkm_wr32(device, 0x70000, 1);
++	nvkm_rd32(device, 0x70000);
++
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x78, 0x00010c12, 0x00001200,
++			     0x00000016, 0, 0, "FAN_COOLER_SET");
++	mutex_unlock(&pmu->lock);
++
++	nvkm_debug(subdev, "PMU FAN_COOLER_SET manual=%d pct=%u ret=%d pwm=%08x/%08x\n",
++		  manual, pct, ret, nvkm_rd32(device, 0x10eb20), nvkm_rd32(device, 0x10eb24));
++}
++
++int
++gp102_pmu_fan_set_manual(struct nvkm_pmu *base, bool manual, u32 pct)
++{
++	struct gp102_pmu *pmu;
++	unsigned long flags;
++
++	if (!gp102_pmu_is_alive(base))
++		return -EOPNOTSUPP;
++
++	pmu = gp102_pmu(base);
++	if (!pmu->fan_inited)
++		return -EOPNOTSUPP;
++
++	spin_lock_irqsave(&pmu->fan_lock, flags);
++	pmu->fan_manual = manual;
++	pmu->fan_manual_pct = clamp_t(u32, pct, 0, 100);
++	spin_unlock_irqrestore(&pmu->fan_lock, flags);
++
++	schedule_work(&pmu->fan_work);
++	return 0;
++}
++
+-- 
+2.47.3
+

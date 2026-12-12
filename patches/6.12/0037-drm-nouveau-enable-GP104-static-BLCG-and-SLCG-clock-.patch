@@ -1,0 +1,290 @@
+From f4442d8dab2a6ba7b7116ff94566e1f30c3849f3 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 16:47:10 +1300
+Subject: [PATCH 37/41] drm/nouveau: enable GP104 static BLCG and SLCG clock
+ gating tables
+
+Populate GP104 block-level (BLCG) and second-level (SLCG) clock gating init tables for GR, XBAR, PERF, FB, and THERM, gated by the existing NvPmEnableGating option (default on).
+---
+ nvkm/engine/gr/gp104.c    | 148 ++++++++++++++++++++++++++++++++++++++
+ nvkm/subdev/fb/gp102.c    |  37 ++++++++++
+ nvkm/subdev/therm/gp100.c |  35 +++++++++
+ 3 files changed, 220 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp104.c b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp104.c
+index 6802cb9..3e1163d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp104.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp104.c
+@@ -23,6 +23,153 @@
+ #include "ctxgf100.h"
+ 
+ #include <nvif/class.h>
++#include <subdev/therm.h>
++
++static const struct nvkm_therm_clkgate_init
++gp104_clkgate_blcg_init_gr_0[] = {
++	/* FE, DS, PDB, CWD, PD, SKED, RSTR2D, SCC, FECS */
++	{ 0x4041f0, 1, 0x00004046 },
++	{ 0x405860, 1, 0x00004042 },
++	{ 0x40590c, 1, 0x00004044 },
++	{ 0x405bf0, 1, 0x00004044 },
++	{ 0x406000, 1, 0x00004044 },
++	{ 0x407000, 1, 0x00004041 },
++	{ 0x4078c0, 1, 0x00000042 },
++	{ 0x408040, 1, 0x00004044 },
++	{ 0x409890, 1, 0x0000007f },
++	{ 0x4098b0, 1, 0x0000007f },
++	/* BES: ZROP, RDM, CROP */
++	{ 0x408810, 1, 0x00004042 },
++	{ 0x4089a8, 1, 0x00004042 },
++	{ 0x408a80, 1, 0x00004042 },
++	/* GPCS: PROP, FRSTR, WIDCLIP, TC, SETUP, MMU, ZCULL, CRSTR, GPM, SWDX, WDXPS, GCC, GPCCS, PPCS */
++	{ 0x418500, 1, 0x00004044 },
++	{ 0x418608, 1, 0x00004042 },
++	{ 0x418688, 1, 0x00004042 },
++	{ 0x418718, 1, 0x00000042 },
++	{ 0x418828, 1, 0x00000044 },
++	{ 0x418898, 1, 0x00000042 },
++	{ 0x418970, 1, 0x00004042 },
++	{ 0x418bbc, 1, 0x00004042 },
++	{ 0x418c70, 1, 0x00004044 },
++	{ 0x418cf0, 1, 0x00004044 },
++	{ 0x418d70, 1, 0x00004044 },
++	{ 0x418e0c, 1, 0x00004044 },
++	{ 0x418f0c, 1, 0x00004044 },
++	{ 0x419020, 1, 0x00004042 },
++	{ 0x419038, 1, 0x00000042 },
++	{ 0x41a890, 1, 0x0000007f },
++	{ 0x41a8b0, 1, 0x0000007f },
++	{ 0x41be28, 1, 0x00000042 },
++	{ 0x41bed0, 1, 0x00004044 },
++	{ 0x41bfe8, 1, 0x00004044 },
++	/* TPCS: PE, TEX, MPC, L1C, SM */
++	{ 0x419868, 1, 0x00000042 },
++	{ 0x419a40, 1, 0x00000042 },
++	{ 0x419a48, 8, 0x00004042 },
++	{ 0x419c70, 1, 0x00004044 },
++	{ 0x419cd4, 2, 0x00000002 },
++	{ 0x419f90, 1, 0x00000002 },
++	{ 0x419fd0, 1, 0x00004044 },
++	{ 0x419fd8, 1, 0x00004046 },
++	{ 0x419fe0, 1, 0x00004044 },
++	{ 0x419fe8, 1, 0x00000042 },
++	{ 0x419ff0, 1, 0x00004045 },
++	{ 0x419ff8, 1, 0x00000002 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_init
++gp104_clkgate_slcg_init_gr_0[] = {
++	/* FE, DS, PDB, PD, SKED, RSTR2D, SCC, FECS */
++	{ 0x4041f4, 1, 0x00000000 },
++	{ 0x405864, 1, 0x00000000 },
++	{ 0x405910, 1, 0xfffffff0 },
++	{ 0x406004, 1, 0x00000200 },
++	{ 0x407004, 1, 0x00000000 },
++	{ 0x4078c4, 1, 0x00000000 },
++	{ 0x408044, 1, 0x00000000 },
++	{ 0x40917c, 1, 0x00020008 },
++	{ 0x409894, 1, 0x00000040 },
++	/* BES */
++	{ 0x408814, 1, 0x00000000 },
++	{ 0x4089ac, 1, 0x00000000 },
++	{ 0x408a24, 1, 0x00000000 },
++	{ 0x408a84, 1, 0x00000000 },
++	/* GPCS */
++	{ 0x418504, 1, 0x00000000 },
++	{ 0x41860c, 1, 0x00000000 },
++	{ 0x41868c, 1, 0x00000000 },
++	{ 0x41871c, 1, 0x00000000 },
++	{ 0x41882c, 1, 0x00000000 },
++	{ 0x41889c, 1, 0x00000000 },
++	{ 0x418974, 1, 0x00000000 },
++	{ 0x418bc0, 1, 0x00000000 },
++	{ 0x418c74, 1, 0xffffffc0 },
++	{ 0x418cf4, 1, 0xfffffffc },
++	{ 0x418d74, 1, 0xffffffe0 },
++	{ 0x418f10, 1, 0xffffffe0 },
++	{ 0x41a17c, 1, 0x00020008 },
++	{ 0x41a894, 1, 0x00000040 },
++	{ 0x41be2c, 1, 0x04115fc0 },
++	{ 0x41bed4, 1, 0xfffffff6 },
++	{ 0x41bfec, 1, 0xfffffff0 },
++	/* TPCS: PE, TEX (conservative union of Maxwell/Volta errata bits), L1C, SM */
++	{ 0x41986c, 1, 0x00000104 },
++	{ 0x419a44, 1, 0x00000008 },
++	{ 0x419a4c, 1, 0x000001f8 },
++	{ 0x419a54, 1, 0x0000003c },
++	{ 0x419a5c, 1, 0x0000000c },
++	{ 0x419a64, 1, 0x000001ba },
++	{ 0x419a6c, 2, 0x00000000 },
++	{ 0x419a7c, 1, 0x0000003c },
++	{ 0x419a84, 1, 0x0000000c },
++	{ 0x419cd8, 2, 0x00000000 },
++	{ 0x419fd4, 1, 0x00000000 },
++	{ 0x419fdc, 1, 0xffedff00 },
++	{ 0x419fe4, 1, 0x00001b00 },
++	{ 0x419ff4, 2, 0x00000000 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_init
++gp104_clkgate_blcg_init_xbar_0[] = {
++	{ 0x13c820, 1, 0x0001004a },
++	{ 0x13c920, 1, 0x0000004a },
++	{ 0x13dc04, 1, 0x0001004a },
++	{ 0x13cbe0, 1, 0x00000042 },
++	{ 0x13cc00, 1, 0x00000042 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_init
++gp104_clkgate_slcg_init_xbar_0[] = {
++	{ 0x13c824, 1, 0x00000000 },
++	{ 0x13c924, 1, 0x00000000 },
++	{ 0x13dc08, 1, 0x00000000 },
++	{ 0x13cbe4, 1, 0x00000000 },
++	{ 0x13cc04, 1, 0x00000000 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_init
++gp104_clkgate_slcg_init_perf_0[] = {
++	{ 0x1b4124, 1, 0x00000001 },
++	{ 0x1b8018, 1, 0x000001ff },
++	{ 0x1bc018, 1, 0x000001ff },
++	{ 0x1be018, 1, 0x000001ff },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_pack
++gp104_clkgate_pack[] = {
++	{ gp104_clkgate_blcg_init_gr_0 },
++	{ gp104_clkgate_slcg_init_gr_0 },
++	{ gp104_clkgate_blcg_init_xbar_0 },
++	{ gp104_clkgate_slcg_init_xbar_0 },
++	{ gp104_clkgate_slcg_init_perf_0 },
++	{}
++};
+ 
+ static const struct gf100_gr_func
+ gp104_gr = {
+@@ -53,6 +200,7 @@ gp104_gr = {
+ 	.ppc_nr = 3,
+ 	.grctx = &gp104_grctx,
+ 	.zbc = &gp102_gr_zbc,
++	.clkgate_pack = gp104_clkgate_pack,
+ 	.sclass = {
+ 		{ -1, -1, FERMI_TWOD_A },
+ 		{ -1, -1, KEPLER_INLINE_TO_MEMORY_B },
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gp102.c
+index b61dd37..b17c779 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/gp102.c
+@@ -66,6 +66,39 @@ gp102_fb_oneinit(struct nvkm_fb *fb)
+ 	return gf100_fb_oneinit(fb);
+ }
+ 
++static const struct nvkm_therm_clkgate_init
++gp102_fb_clkgate_blcg_init_fbhub_0[] = {
++	{ 0x100c98, 1, 0x00000242 },
++	{ 0x100d10, 1, 0x0000c242 },
++	{ 0x100d30, 1, 0x0000c242 },
++	{ 0x100d3c, 1, 0x00000242 },
++	{ 0x100d48, 1, 0x0000c242 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_init
++gp102_fb_clkgate_slcg_init_fbhub_0[] = {
++	{ 0x100c9c, 1, 0x00000000 },
++	{ 0x100d14, 1, 0x00000000 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_init
++gp102_fb_clkgate_blcg_init_ltc_0[] = {
++	{ 0x17e030, 1, 0x00000044 },
++	{ 0x17e040, 1, 0x00000044 },
++	{ 0x17e3c8, 1, 0x00000044 },
++	{ 0x17e3e0, 1, 0x00000044 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_init
++gp102_fb_clkgate_slcg_init_ltc_0[] = {
++	{ 0x17e050, 1, 0x00000000 },
++	{ 0x17e35c, 1, 0x00000000 },
++	{}
++};
++
+ static const struct nvkm_therm_clkgate_init
+ gp102_fb_clkgate_blcg_init_main_0[] = {
+ 	{ 0x9a0000, 1, 0x00000043 },
+@@ -74,6 +107,10 @@ gp102_fb_clkgate_blcg_init_main_0[] = {
+ 
+ static const struct nvkm_therm_clkgate_pack
+ gp102_fb_clkgate_pack[] = {
++	{ gp102_fb_clkgate_blcg_init_fbhub_0 },
++	{ gp102_fb_clkgate_slcg_init_fbhub_0 },
++	{ gp102_fb_clkgate_blcg_init_ltc_0 },
++	{ gp102_fb_clkgate_slcg_init_ltc_0 },
+ 	{ gp102_fb_clkgate_blcg_init_main_0 },
+ 	{}
+ };
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
+index 53c8bcd..20f44a0 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gp100.c
+@@ -224,6 +224,38 @@ gp100_clkgate_engine_mask(struct nvkm_device *device)
+ 	return mask;
+ }
+ 
++static const struct nvkm_therm_clkgate_init
++gp102_clkgate_sys_init_0[] = {
++	/* PBUS BLCG + SLCG */
++	{ 0x001c00, 1, 0x00000042 },
++	{ 0x001c04, 1, 0x00000000 },
++	/* PFIFO BLCG + SLCG */
++	{ 0x0026a4, 1, 0x0000c242 },
++	{ 0x0026ac, 1, 0x00000100 },
++	/* THERM SLCG (conservative Volta errata bit 3 kept disabled) */
++	{ 0x0206b8, 1, 0x00000008 },
++	/* XVE / XP3G BLCG + SLCG */
++	{ 0x0884e8, 1, 0x00000044 },
++	{ 0x0884ec, 1, 0x00000000 },
++	{ 0x08e000, 1, 0x0000004b },
++	/* CE BLCG + SLCG */
++	{ 0x104200, 1, 0x0000c242 },
++	{ 0x104204, 1, 0x00000040 },
++	/* Chiplet + PRI ring SLCG */
++	{ 0x10c07c, 1, 0x00000000 },
++	{ 0x10d07c, 1, 0x00000000 },
++	{ 0x10e07c, 1, 0x00000000 },
++	{ 0x10e17c, 1, 0x00000000 },
++	{ 0x1200a8, 1, 0x00000000 },
++	{}
++};
++
++static const struct nvkm_therm_clkgate_pack
++gp102_clkgate_sys_pack[] = {
++	{ gp102_clkgate_sys_init_0 },
++	{}
++};
++
+ static void
+ gp100_clkgate_enable(struct nvkm_therm *therm)
+ {
+@@ -231,6 +263,9 @@ gp100_clkgate_enable(struct nvkm_therm *therm)
+ 	u32 mask = gp100_clkgate_engine_mask(device);
+ 	int i;
+ 
++	if (device->chipset >= 0x132 && device->chipset <= 0x138)
++		gf100_clkgate_init(therm, gp102_clkgate_sys_pack);
++
+ 	if (!mask)
+ 		return;
+ 
+-- 
+2.47.3
+

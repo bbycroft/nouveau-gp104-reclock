@@ -1,0 +1,377 @@
+From e954272d413da6d947fc04dfba690979398225a7 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 28 Nov 2026 16:32:15 +1300
+Subject: [PATCH 13/41] drm/nouveau/acr/sec2: support R580 GP102 LS PMU and
+ SEC2 v2 boot
+
+Add versioned R580 ACR (acr/*-580.bin) and SEC2 v2 (sec2/*-580.bin)
+firmware entries for GP102/GP104, gated by gp102_pmu_r580_ready() so
+partial firmware installations cleanly fall back to the stock
+linux-firmware images.
+
+Fix WPR layout sizing for R580 overlay images, add WPR bounds checks,
+start the ACR-loaded Level-2 LS PMU after SEC2 RTOS initmsg, route
+subsequent falcon bootstraps through the live PMU, and wait for R580
+SEC2 UNLOAD to release RESET_PLM and enter sleep rather than halting.
+---
+ nvkm/engine/sec2/base.c  | 38 +++++++++++++++++++---
+ nvkm/engine/sec2/gp102.c | 52 +++++++++++++++++++++++++----
+ nvkm/engine/sec2/priv.h  |  1 +
+ nvkm/subdev/acr/gp102.c  | 70 ++++++++++++++++++++++++++++++++++++++--
+ 4 files changed, 147 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/sec2/base.c b/drivers/gpu/drm/nouveau/nvkm/engine/sec2/base.c
+index f2c60da..e8ae625 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/sec2/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/sec2/base.c
+@@ -23,6 +23,8 @@
+ 
+ #include <core/firmware.h>
+ #include <subdev/mc.h>
++#include <subdev/acr.h>
++#include <subdev/pmu.h>
+ #include <subdev/timer.h>
+ 
+ #include <nvfw/sec2.h>
+@@ -57,10 +59,21 @@ nvkm_sec2_fini(struct nvkm_engine *engine, bool suspend)
+ 					    msecs_to_jiffies(1000));
+ 		WARN_ON(ret);
+ 
+-		nvkm_msec(subdev->device, 2000,
+-			if (nvkm_falcon_rd32(falcon, 0x100) & 0x00000010)
+-				break;
+-		);
++		if (sec2->func->unload_plm) {
++			/* R580 SEC2 UNLOAD unlocks RESET_PLM (0x3c4 bit 4) and
++			 * executes sleep instead of exit (CPUCTL.HALT).
++			 */
++			nvkm_msec(subdev->device, 2000,
++				if ((nvkm_falcon_rd32(falcon, 0x3c4) & 0x00000010) &&
++				    (nvkm_falcon_rd32(falcon, 0x100) & 0x00000020))
++					break;
++			);
++		} else {
++			nvkm_msec(subdev->device, 2000,
++				if (nvkm_falcon_rd32(falcon, 0x100) & 0x00000010)
++					break;
++			);
++		}
+ 	}
+ 
+ 	nvkm_inth_block(&subdev->inth);
+@@ -89,6 +102,23 @@ nvkm_sec2_init(struct nvkm_engine *engine)
+ 	nvkm_inth_allow(&subdev->inth);
+ 
+ 	nvkm_falcon_start(falcon);
++
++	/* After SEC2 RTOS is up, start ACR-loaded Level-2 LS PMU if present. */
++	if (nvkm_pmu_has_boot_late(subdev->device->pmu)) {
++		int pret;
++
++		nvkm_msec(subdev->device, 2000,
++			if (atomic_read(&sec2->initmsg))
++				break;
++		);
++		if (atomic_read(&sec2->initmsg) <= 0) {
++			nvkm_error(subdev, "initmsg timeout, skip PMU late boot\n");
++			return 0;
++		}
++		nvkm_debug(subdev, "SEC2 up, starting LS PMU\n");
++		pret = nvkm_pmu_boot_late(subdev->device->pmu);
++		nvkm_debug(subdev, "PMU late boot %d\n", pret);
++	}
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/sec2/gp102.c b/drivers/gpu/drm/nouveau/nvkm/engine/sec2/gp102.c
+index c64013d..5fa6264 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/sec2/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/sec2/gp102.c
+@@ -23,6 +23,7 @@
+ 
+ #include <core/memory.h>
+ #include <subdev/acr.h>
++#include <subdev/pmu.h>
+ #include <subdev/timer.h>
+ 
+ #include <nvfw/flcn.h>
+@@ -68,6 +69,9 @@ gp102_sec2_acr_bootstrap_falcon(struct nvkm_falcon *falcon,
+ 		.falcon_id = id,
+ 	};
+ 
++	if (gp102_pmu_is_alive(sec2->engine.subdev.device->pmu))
++		return gp102_pmu_acr_bootstrap(sec2->engine.subdev.device->pmu, id);
++
+ 	return nvkm_falcon_cmdq_send(sec2->cmdq, &cmd.cmd.hdr,
+ 				     gp102_sec2_acr_bootstrap_falcon_callback,
+ 				     &sec2->engine.subdev,
+@@ -90,10 +94,25 @@ static void
+ gp102_sec2_acr_bld_write(struct nvkm_acr *acr, u32 bld,
+ 			 struct nvkm_acr_lsfw *lsfw)
+ {
+-	const struct loader_config_v1 hdr = {
++	u32 packed = 0;
++	u32 code_total = lsfw->app_size;
++	struct loader_config_v1 hdr;
++
++	/* R580 desc.app_size is virtual (overlays); image.bin is smaller.
++	 * Same BL as 2017 treats code_size_total as DMA length.
++	 */
++	if (lsfw->img.size > lsfw->app_start_offset)
++		packed = lsfw->img.size - lsfw->app_start_offset;
++	if (packed && code_total > packed)
++		code_total = packed;
++	nvkm_debug(&acr->subdev,
++		   "sec2 bld app_size 0x%x packed 0x%x code_total 0x%x\n",
++		   lsfw->app_size, packed, code_total);
++
++	hdr = (struct loader_config_v1) {
+ 		.dma_idx = FALCON_SEC2_DMAIDX_UCODE,
+ 		.code_dma_base = lsfw->offset.img + lsfw->app_start_offset,
+-		.code_size_total = lsfw->app_size,
++		.code_size_total = code_total,
+ 		.code_size_to_load = lsfw->app_resident_code_size,
+ 		.code_entry_point = lsfw->app_imem_entry,
+ 		.data_dma_base = lsfw->offset.img + lsfw->app_start_offset +
+@@ -114,7 +133,8 @@ gp102_sec2_acr_0 = {
+ 	.bld_patch = gp102_sec2_acr_bld_patch,
+ 	.bootstrap_falcons = BIT_ULL(NVKM_ACR_LSF_FECS) |
+ 			     BIT_ULL(NVKM_ACR_LSF_GPCCS) |
+-			     BIT_ULL(NVKM_ACR_LSF_SEC2),
++			     BIT_ULL(NVKM_ACR_LSF_SEC2) |
++			     BIT_ULL(NVKM_ACR_LSF_PMU),
+ 	.bootstrap_falcon = gp102_sec2_acr_bootstrap_falcon,
+ };
+ 
+@@ -224,6 +244,16 @@ gp102_sec2 = {
+ 	.initmsg = gp102_sec2_initmsg,
+ };
+ 
++static const struct nvkm_sec2_func
++gp102_sec2_v2 = {
++	.flcn = &gp102_sec2_flcn,
++	.unit_unload = NV_SEC2_UNIT_V2_UNLOAD,
++	.unit_acr = NV_SEC2_UNIT_V2_ACR,
++	.unload_plm = true,
++	.intr = gp102_sec2_intr,
++	.initmsg = gp102_sec2_initmsg,
++};
++
+ MODULE_FIRMWARE("nvidia/gp102/sec2/desc.bin");
+ MODULE_FIRMWARE("nvidia/gp102/sec2/image.bin");
+ MODULE_FIRMWARE("nvidia/gp102/sec2/sig.bin");
+@@ -275,7 +305,8 @@ gp102_sec2_acr_1 = {
+ 	.bld_patch = gp102_sec2_acr_bld_patch_1,
+ 	.bootstrap_falcons = BIT_ULL(NVKM_ACR_LSF_FECS) |
+ 			     BIT_ULL(NVKM_ACR_LSF_GPCCS) |
+-			     BIT_ULL(NVKM_ACR_LSF_SEC2),
++			     BIT_ULL(NVKM_ACR_LSF_SEC2) |
++			     BIT_ULL(NVKM_ACR_LSF_PMU),
+ 	.bootstrap_falcon = gp102_sec2_acr_bootstrap_falcon,
+ };
+ 
+@@ -283,6 +314,8 @@ int
+ gp102_sec2_load(struct nvkm_sec2 *sec2, int ver,
+ 		const struct nvkm_sec2_fwif *fwif)
+ {
++	if (ver == 580 && !gp102_pmu_r580_ready(&sec2->engine.subdev))
++		return -ENOENT;
+ 	return nvkm_acr_lsfw_load_sig_image_desc_v1(&sec2->engine.subdev,
+ 						    &sec2->falcon,
+ 						    NVKM_ACR_LSF_SEC2, "sec2/",
+@@ -302,11 +335,16 @@ MODULE_FIRMWARE("nvidia/gp107/sec2/desc-1.bin");
+ MODULE_FIRMWARE("nvidia/gp107/sec2/image-1.bin");
+ MODULE_FIRMWARE("nvidia/gp107/sec2/sig-1.bin");
+ 
++MODULE_FIRMWARE("nvidia/gp104/sec2/desc-580.bin");
++MODULE_FIRMWARE("nvidia/gp104/sec2/image-580.bin");
++MODULE_FIRMWARE("nvidia/gp104/sec2/sig-580.bin");
++
+ static const struct nvkm_sec2_fwif
+ gp102_sec2_fwif[] = {
+-	{  1, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_1 },
+-	{  0, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_0 },
+-	{ -1, gp102_sec2_nofw, &gp102_sec2 },
++	{ 580, gp102_sec2_load, &gp102_sec2_v2, &gp102_sec2_acr_1 },
++	{   1, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_1 },
++	{   0, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_0 },
++	{  -1, gp102_sec2_nofw, &gp102_sec2 },
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/sec2/priv.h b/drivers/gpu/drm/nouveau/nvkm/engine/sec2/priv.h
+index e158a40..2dfe29a 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/sec2/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/sec2/priv.h
+@@ -11,6 +11,7 @@ struct nvkm_sec2_func {
+ 	const struct nvkm_falcon_func *flcn;
+ 	u8 unit_unload;
+ 	u8 unit_acr;
++	bool unload_plm;
+ 	struct nvkm_intr *(*intr_vector)(struct nvkm_sec2 *, enum nvkm_intr_type *);
+ 	irqreturn_t (*intr)(struct nvkm_inth *);
+ 	int (*initmsg)(struct nvkm_sec2 *);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp102.c
+index 084f284..afdb833 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp102.c
+@@ -26,9 +26,25 @@
+ #include <subdev/mmu.h>
+ #include <engine/sec2.h>
+ 
++#include <subdev/pmu.h>
++
+ #include <nvfw/acr.h>
+ #include <nvfw/flcn.h>
+ 
++static int
++gp102_acr_wpr_ok(struct nvkm_acr *acr, u32 off, u32 len, const char *what)
++{
++	u64 sz = nvkm_memory_size(acr->wpr);
++
++	if ((u64)off + len > sz) {
++		nvkm_error(&acr->subdev,
++			   "WPR %s 0x%x+0x%x past map 0x%llx\n",
++			   what, off, len, sz);
++		return -E2BIG;
++	}
++	return 0;
++}
++
+ int
+ gp102_acr_wpr_patch(struct nvkm_acr *acr, s64 adjust)
+ {
+@@ -38,6 +54,8 @@ gp102_acr_wpr_patch(struct nvkm_acr *acr, s64 adjust)
+ 	u32 offset = 0;
+ 
+ 	do {
++		if (gp102_acr_wpr_ok(acr, offset, sizeof(hdr), "hdr"))
++			return -E2BIG;
+ 		nvkm_robj(acr->wpr, offset, &hdr, sizeof(hdr));
+ 		wpr_header_v1_dump(&acr->subdev, &hdr);
+ 
+@@ -45,9 +63,15 @@ gp102_acr_wpr_patch(struct nvkm_acr *acr, s64 adjust)
+ 			if (lsfw->id != hdr.falcon_id)
+ 				continue;
+ 
++			if (gp102_acr_wpr_ok(acr, hdr.lsb_offset, sizeof(lsb),
++					     "lsb"))
++				return -E2BIG;
+ 			nvkm_robj(acr->wpr, hdr.lsb_offset, &lsb, sizeof(lsb));
+ 			lsb_header_v1_dump(&acr->subdev, &lsb);
+ 
++			if (gp102_acr_wpr_ok(acr, lsb.tail.bl_data_off,
++					     lsfw->func->bld_size, "bld"))
++				return -E2BIG;
+ 			lsfw->func->bld_patch(acr, lsb.tail.bl_data_off, adjust);
+ 			break;
+ 		}
+@@ -69,6 +93,8 @@ gp102_acr_wpr_build_lsb(struct nvkm_acr *acr, struct nvkm_acr_lsfw *lsfw)
+ 	memcpy(&hdr.signature, lsfw->sig->data, lsfw->sig->size);
+ 	gm200_acr_wpr_build_lsb_tail(lsfw, &hdr.tail);
+ 
++	if (gp102_acr_wpr_ok(acr, lsfw->offset.lsb, sizeof(hdr), "lsb-wr"))
++		return -E2BIG;
+ 	nvkm_wobj(acr->wpr, lsfw->offset.lsb, &hdr, sizeof(hdr));
+ 	return 0;
+ }
+@@ -87,11 +113,24 @@ gp102_acr_wpr_build(struct nvkm_acr *acr, struct nvkm_acr_lsf *rtos)
+ 			.falcon_id = lsfw->id,
+ 			.lsb_offset = lsfw->offset.lsb,
+ 			.bootstrap_owner = NVKM_ACR_LSF_SEC2,
+-			.lazy_bootstrap = rtos && lsfw->id != rtos->id,
++			.lazy_bootstrap = rtos && lsfw->id != rtos->id && lsfw->id != NVKM_ACR_LSF_PMU,
+ 			.bin_version = sig->version,
+ 			.status = WPR_HEADER_V1_STATUS_COPY,
+ 		};
+ 
++		nvkm_debug(&acr->subdev,
++			   "WPR %s lsb=0x%x img=0x%x+0x%x bld=0x%x lazy=%d\n",
++			   nvkm_acr_lsf_id(lsfw->id), lsfw->offset.lsb,
++			   lsfw->offset.img, lsfw->img.size, lsfw->offset.bld,
++			   hdr.lazy_bootstrap);
++
++		if (gp102_acr_wpr_ok(acr, offset, sizeof(hdr), "hdr-wr") ||
++		    gp102_acr_wpr_ok(acr, lsfw->offset.img, lsfw->img.size,
++				     "img-wr") ||
++		    gp102_acr_wpr_ok(acr, lsfw->offset.bld, lsfw->func->bld_size,
++				     "bld-wr"))
++			return -E2BIG;
++
+ 		/* Write WPR header. */
+ 		nvkm_wobj(acr->wpr, offset, &hdr, sizeof(hdr));
+ 		offset += sizeof(hdr);
+@@ -111,6 +150,8 @@ gp102_acr_wpr_build(struct nvkm_acr *acr, struct nvkm_acr_lsf *rtos)
+ 	}
+ 
+ 	/* Finalise WPR. */
++	if (gp102_acr_wpr_ok(acr, offset, 4, "term"))
++		return -E2BIG;
+ 	nvkm_wo32(acr->wpr, offset, WPR_HEADER_V1_FALCON_ID_INVALID);
+ 	return 0;
+ }
+@@ -127,6 +168,10 @@ gp102_acr_wpr_alloc(struct nvkm_acr *acr, u32 wpr_size)
+ 	acr->shadow_start = nvkm_memory_addr(acr->wpr);
+ 	acr->wpr_start = acr->shadow_start + (nvkm_memory_size(acr->wpr) >> 1);
+ 	acr->wpr_end = acr->wpr_start + (nvkm_memory_size(acr->wpr) >> 1);
++	nvkm_debug(&acr->subdev,
++		   "WPR alloc layout 0x%x mem 0x%llx shadow %llx start %llx end %llx\n",
++		   wpr_size, nvkm_memory_size(acr->wpr),
++		   acr->shadow_start, acr->wpr_start, acr->wpr_end);
+ 	return 0;
+ }
+ 
+@@ -148,12 +193,16 @@ gp102_acr_wpr_layout(struct nvkm_acr *acr)
+ 
+ 		wpr  = ALIGN(wpr, 4096);
+ 		lsfw->offset.img = wpr;
+-		wpr += lsfw->img.size;
++		wpr += max_t(u32, lsfw->img.size, lsfw->ucode_size + lsfw->data_size);
+ 
+ 		wpr  = ALIGN(wpr, 256);
+ 		lsfw->offset.bld = wpr;
+ 		lsfw->bl_data_size = ALIGN(lsfw->func->bld_size, 256);
+ 		wpr += lsfw->bl_data_size;
++		nvkm_debug(&acr->subdev,
++			   "WPR layout %s img 0x%x @ 0x%x, next 0x%x\n",
++			   nvkm_acr_lsf_id(lsfw->id), lsfw->img.size,
++			   lsfw->offset.img, wpr);
+ 	}
+ 
+ 	return wpr;
+@@ -227,6 +276,8 @@ MODULE_FIRMWARE("nvidia/gp102/acr/ucode_load.bin");
+ 
+ MODULE_FIRMWARE("nvidia/gp104/acr/bl.bin");
+ MODULE_FIRMWARE("nvidia/gp104/acr/ucode_load.bin");
++MODULE_FIRMWARE("nvidia/gp104/acr/bl-580.bin");
++MODULE_FIRMWARE("nvidia/gp104/acr/ucode_load-580.bin");
+ 
+ MODULE_FIRMWARE("nvidia/gp106/acr/bl.bin");
+ MODULE_FIRMWARE("nvidia/gp106/acr/ucode_load.bin");
+@@ -234,9 +285,22 @@ MODULE_FIRMWARE("nvidia/gp106/acr/ucode_load.bin");
+ MODULE_FIRMWARE("nvidia/gp107/acr/bl.bin");
+ MODULE_FIRMWARE("nvidia/gp107/acr/ucode_load.bin");
+ 
++static int
++gp102_acr_hsfw_ctor_580(struct nvkm_acr *acr, const char *bl, const char *fw,
++			const char *name, int ver,
++			const struct nvkm_acr_hsf_fwif *fwif)
++{
++	if (!gp102_pmu_r580_ready(&acr->subdev))
++		return -ENOENT;
++	return gm200_acr_hsfw_ctor(acr, bl, fw, name, ver, fwif);
++}
++
+ static const struct nvkm_acr_hsf_fwif
+ gp102_acr_load_fwif[] = {
+-	{ 0, gm200_acr_hsfw_ctor, &gp102_acr_load_0, NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
++	{ 580, gp102_acr_hsfw_ctor_580, &gp102_acr_load_0,
++	  NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
++	{   0, gm200_acr_hsfw_ctor, &gp102_acr_load_0,
++	  NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
+ 	{}
+ };
+ 
+-- 
+2.47.3
+

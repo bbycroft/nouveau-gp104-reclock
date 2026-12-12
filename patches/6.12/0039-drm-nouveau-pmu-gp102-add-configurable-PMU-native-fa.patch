@@ -1,0 +1,392 @@
+From 5cbbd5fd5f6c7d6f084a3d1bee0a5c3c31cc282e Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 17:38:25 +1300
+Subject: [PATCH 39/41] drm/nouveau/pmu/gp102: add configurable PMU-native fan
+ zero-RPM ceiling (NvFanZeroRpmC)
+
+Add an opt-in NvFanZeroRpmC=40..60 module config option (default 0, stock VBIOS) and runtime debugfs fan_zero_rpm control that programs the PMU FAN_POLICY FAN_STOP hysteresis fields (start >= N C, stop < N - 5 C) while leaving the VBIOS fan curve above the ceiling untouched.
+
+Seed from NvFanZeroRpmC once so runtime debugfs overrides persist across S3 suspend/resume, and report zero_rpm_max_c in debugfs fan_status.
+---
+ include/nvkm/subdev/pmu.h     |   3 +
+ nouveau_debugfs.c             |  85 +++++++++++++++++
+ nvkm/subdev/pmu/gp102.h       |   3 +
+ nvkm/subdev/pmu/gp102_therm.c | 172 +++++++++++++++++++++++++++++++++-
+ 4 files changed, 260 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index 60e4b0b..976df8e 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -139,6 +139,7 @@ void nvkm_memx_unblock(struct nvkm_memx *);
+ 
+ struct gp102_pmu_fan_status {
+ 	bool therm_timer_enabled;
++	u32 zero_rpm_c;
+ 	struct {
+ 		u8 type;
+ 		u32 rpm, applied_q16, requested_q16;
+@@ -152,6 +153,8 @@ struct gp102_pmu_fan_status {
+ 
+ int gp102_pmu_fan_status_get(struct nvkm_pmu *, struct gp102_pmu_fan_status *);
+ int gp102_pmu_fan_set_manual(struct nvkm_pmu *pmu, bool manual, u32 pct);
++int gp102_pmu_fan_zero_rpm_get(struct nvkm_pmu *pmu, u32 *temp_c);
++int gp102_pmu_fan_zero_rpm_set(struct nvkm_pmu *pmu, u32 temp_c);
+ 
+ struct gp102_pmu_lpwr_status {
+ 	bool inited;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_debugfs.c b/drivers/gpu/drm/nouveau/nouveau_debugfs.c
+index fa384a7..2b6a9bb 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_debugfs.c
++++ b/drivers/gpu/drm/nouveau/nouveau_debugfs.c
+@@ -270,6 +270,7 @@ nouveau_debugfs_fan_status(struct seq_file *m, void *data)
+ 		return ret;
+ 
+ 	seq_printf(m, "therm_policy_timer: %u\n", st.therm_timer_enabled);
++	seq_printf(m, "zero_rpm_max_c: %u\n", st.zero_rpm_c);
+ 	for (i = 0; i < ARRAY_SIZE(st.cooler); i++) {
+ 		if (!st.cooler[i].type)
+ 			continue;
+@@ -525,12 +526,96 @@ static const struct file_operations nouveau_lpwr_fops = {
+ 	.release = single_release,
+ };
+ 
++static int
++nouveau_debugfs_fan_zero_rpm_get(struct seq_file *m, void *data)
++{
++	struct drm_device *drm_dev = m->private;
++	struct nouveau_drm *drm = nouveau_drm(drm_dev);
++	u32 temp_c = 0;
++	int ret;
++
++	ret = pm_runtime_get_sync(drm_dev->dev);
++	if (ret < 0 && ret != -EACCES) {
++		pm_runtime_put_autosuspend(drm_dev->dev);
++		return ret;
++	}
++
++	ret = gp102_pmu_fan_zero_rpm_get(nvxx_device(drm)->pmu, &temp_c);
++	pm_runtime_mark_last_busy(drm_dev->dev);
++	pm_runtime_put_autosuspend(drm_dev->dev);
++	if (ret)
++		return ret;
++
++	if (temp_c)
++		seq_printf(m, "%u (start>=%uC stop<%uC; write 0 for stock or 40..60)\n",
++			   temp_c, temp_c, temp_c - 5);
++	else
++		seq_puts(m, "0 (stock VBIOS; write 40..60 to enable PMU zero-rpm ceiling)\n");
++	return 0;
++}
++
++static ssize_t
++nouveau_debugfs_fan_zero_rpm_set(struct file *file, const char __user *ubuf,
++				 size_t len, loff_t *offp)
++{
++	struct seq_file *m = file->private_data;
++	struct drm_device *drm_dev = m->private;
++	struct nouveau_drm *drm = nouveau_drm(drm_dev);
++	char buf[32] = {}, *tmp;
++	unsigned int val;
++	int ret;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	if ((tmp = strchr(buf, '\n')))
++		*tmp = '\0';
++
++	if (!strcasecmp(buf, "off") || !strcasecmp(buf, "stock"))
++		val = 0;
++	else {
++		ret = kstrtouint(buf, 10, &val);
++		if (ret)
++			return ret;
++	}
++
++	ret = pm_runtime_get_sync(drm_dev->dev);
++	if (ret < 0 && ret != -EACCES) {
++		pm_runtime_put_autosuspend(drm_dev->dev);
++		return ret;
++	}
++
++	ret = gp102_pmu_fan_zero_rpm_set(nvxx_device(drm)->pmu, val);
++	pm_runtime_mark_last_busy(drm_dev->dev);
++	pm_runtime_put_autosuspend(drm_dev->dev);
++	if (ret < 0)
++		return ret;
++
++	return len;
++}
++
++static int
++nouveau_debugfs_fan_zero_rpm_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, nouveau_debugfs_fan_zero_rpm_get, inode->i_private);
++}
++
++static const struct file_operations nouveau_fan_zero_rpm_fops = {
++	.owner = THIS_MODULE,
++	.open = nouveau_debugfs_fan_zero_rpm_open,
++	.read = seq_read,
++	.write = nouveau_debugfs_fan_zero_rpm_set,
++	.release = single_release,
++};
++
+ static const struct nouveau_debugfs_files {
+ 	const char *name;
+ 	const struct file_operations *fops;
+ } nouveau_debugfs_files[] = {
+ 	{"pstate", &nouveau_pstate_fops},
+ 	{"lpwr", &nouveau_lpwr_fops},
++	{"fan_zero_rpm", &nouveau_fan_zero_rpm_fops},
+ };
+ 
+ void
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index dbb025c..2afbc6d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -309,7 +309,10 @@ struct gp102_pmu {
+ 	u32 last_event_w4;
+ 	bool fan_manual;
+ 	u32 fan_manual_pct;
++	bool fan_zero_rpm_seeded;
++	u32 fan_zero_rpm_c;
+ 	u32 fan_cooler_base[GP102_FAN_COOLER_WORDS];
++	u32 fan_policy_base[GP102_FAN_POLICY_WORDS];
+ 	bool fbpa_banks_inited;
+ 	s8 mclk_profile_state; /* 0 = unchecked, 1 = matched, -1 = unsupported */
+ 	u32 boot_ref;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
+index 34d9e77..b5ae058 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "gp102.h"
+ 
++#include <core/option.h>
+ #include <subdev/bios.h>
+ #include <subdev/bios/bit.h>
+ #include <subdev/gpio.h>
+@@ -452,6 +453,46 @@ gp102_pmu_build_therm_policy(struct gp102_pmu *pmu)
+ 	return true;
+ }
+ 
++#define GP102_FAN_ZERO_RPM_MIN_C	40U
++#define GP102_FAN_ZERO_RPM_MAX_C	60U
++#define GP102_FAN_ZERO_RPM_HYST_C	5U
++
++static void
++gp102_pmu_fan_policy_apply_zero_rpm(u32 *obj_fan_policy, u32 zero_rpm_c)
++{
++	u32 slots = min_t(u32, obj_fan_policy[1], GP102_MAX_FAN_POLICIES);
++	u32 mask = obj_fan_policy[2];
++	u32 pi, lower_c;
++
++	if (!zero_rpm_c)
++		return;
++
++	lower_c = zero_rpm_c - GP102_FAN_ZERO_RPM_HYST_C;
++	for (pi = 0; pi < slots; pi++) {
++		u32 *rec = &obj_fan_policy[4 + pi * 28];
++
++		if (!(mask & BIT(pi)) || rec[0] != 1)
++			continue;
++
++		/* Enable PMU-native FAN_STOP hysteresis while leaving the
++		 * stock VBIOS RPM/PWM curve above zero_rpm_c untouched.
++		 * rec[17]: bFanStopSupported=1 (byte 0), bFanStopEnable=1 (byte 1)
++		 * rec[18]: fanStopLowerLimit (SFXP24.8, turn fan OFF below this)
++		 * rec[19]: fanStopUpperLimit (SFXP24.8, turn fan ON at/above this)
++		 * rec[20..23]: power limits & spin-up hold disabled (0)
++		 * rec[24]: fanStopI2cPowerChannelIdx = 0xff (temp-only)
++		 */
++		rec[17] = 0x00000101;
++		rec[18] = lower_c << 8;
++		rec[19] = zero_rpm_c << 8;
++		rec[20] = 0;
++		rec[21] = 0;
++		rec[22] = 0;
++		rec[23] = 0;
++		rec[24] = 0x000000ff;
++	}
++}
++
+ void
+ gp102_pmu_fan_init(struct gp102_pmu *pmu)
+ {
+@@ -488,6 +529,7 @@ gp102_pmu_fan_init(struct gp102_pmu *pmu)
+ 	};
+ 	u32 *obj_fan_policy;
+ 	u32 cooler_words, policy_words, ctl, seq;
++	long opt_zero_rpm;
+ 	bool has_therm_policy;
+ 	int i;
+ 
+@@ -510,12 +552,37 @@ gp102_pmu_fan_init(struct gp102_pmu *pmu)
+ 		return;
+ 	}
+ 
++	memcpy(pmu->fan_policy_base, obj_fan_policy,
++	       sizeof(pmu->fan_policy_base));
++
+ 	cooler_words = 4 + pmu->fan_cooler_base[1] * 20;
+ 	policy_words = 4 + obj_fan_policy[1] * 28;
+ 	pmu->fan_policy_slots = obj_fan_policy[1];
+ 	pmu->fan_policy_mask = obj_fan_policy[2];
+ 
+ 	mutex_lock(&pmu->lock);
++	if (!pmu->fan_zero_rpm_seeded) {
++		opt_zero_rpm = nvkm_longopt(device->cfgopt, "NvFanZeroRpmC", 0);
++		if (opt_zero_rpm > 0) {
++			u32 clamped = clamp_t(long, opt_zero_rpm,
++					      GP102_FAN_ZERO_RPM_MIN_C,
++					      GP102_FAN_ZERO_RPM_MAX_C);
++
++			if (clamped != opt_zero_rpm)
++				nvkm_warn(subdev,
++					  "NvFanZeroRpmC=%ld out of safe range [%u..%u], clamped to %u C\n",
++					  opt_zero_rpm,
++					  GP102_FAN_ZERO_RPM_MIN_C,
++					  GP102_FAN_ZERO_RPM_MAX_C, clamped);
++			pmu->fan_zero_rpm_c = clamped;
++		} else {
++			pmu->fan_zero_rpm_c = 0;
++		}
++		pmu->fan_zero_rpm_seeded = true;
++	}
++	if (pmu->fan_zero_rpm_c)
++		gp102_pmu_fan_policy_apply_zero_rpm(obj_fan_policy,
++						    pmu->fan_zero_rpm_c);
+ 	nvkm_kmap(pmu->super_surface);
+ 	for (i = 0; i < ARRAY_SIZE(obj_therm_dev); i++)
+ 		nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_THERM_DEVICE + i * 4, obj_therm_dev[i]);
+@@ -567,9 +634,20 @@ gp102_pmu_fan_init(struct gp102_pmu *pmu)
+ 	pmu->therm_policy_loaded = has_therm_policy;
+ 	pmu->fan_restore_needed = false;
+ 	pmu->fan_inited = true;
+-	nvkm_info(subdev, "PMU THERM/FAN initialized (%u cooler(s), pwm=%08x/%08x)\n",
+-		  hweight32(pmu->fan_cooler_base[2]),
+-		  nvkm_rd32(device, 0x10eb20), nvkm_rd32(device, 0x10eb24));
++	if (pmu->fan_zero_rpm_c)
++		nvkm_info(subdev,
++			  "PMU THERM/FAN initialized (%u cooler(s), zero-rpm<=%uC hyst=%uC, pwm=%08x/%08x)\n",
++			  hweight32(pmu->fan_cooler_base[2]),
++			  pmu->fan_zero_rpm_c,
++			  pmu->fan_zero_rpm_c - GP102_FAN_ZERO_RPM_HYST_C,
++			  nvkm_rd32(device, 0x10eb20),
++			  nvkm_rd32(device, 0x10eb24));
++	else
++		nvkm_info(subdev,
++			  "PMU THERM/FAN initialized (%u cooler(s), pwm=%08x/%08x)\n",
++			  hweight32(pmu->fan_cooler_base[2]),
++			  nvkm_rd32(device, 0x10eb20),
++			  nvkm_rd32(device, 0x10eb24));
+ out:
+ 	if (!pmu->fan_inited)
+ 		nvkm_error(subdev, "PMU THERM/FAN init failed; boost clocks disabled for thermal safety\n");
+@@ -773,6 +851,7 @@ gp102_pmu_fan_status_get(struct nvkm_pmu *base, struct gp102_pmu_fan_status *st)
+ 	if (!READ_ONCE(pmu->stopping) && pmu->fan_inited && gp102_pmu_alive_locked(pmu)) {
+ 		memset(st, 0, sizeof(*st));
+ 		st->therm_timer_enabled = pmu->therm_timer_enabled;
++		st->zero_rpm_c = pmu->fan_zero_rpm_c;
+ 		ret = gp102_fan_query_locked(pmu, false, st);
+ 		if (!ret)
+ 			ret = gp102_fan_query_locked(pmu, true, st);
+@@ -780,3 +859,90 @@ gp102_pmu_fan_status_get(struct nvkm_pmu *base, struct gp102_pmu_fan_status *st)
+ 	mutex_unlock(&pmu->lock);
+ 	return ret;
+ }
++
++int
++gp102_pmu_fan_zero_rpm_get(struct nvkm_pmu *base, u32 *temp_c)
++{
++	struct gp102_pmu *pmu;
++
++	if (!temp_c)
++		return -EINVAL;
++	if (!gp102_pmu_is_alive(base))
++		return -EOPNOTSUPP;
++
++	pmu = gp102_pmu(base);
++	mutex_lock(&pmu->lock);
++	if (!pmu->fan_inited) {
++		mutex_unlock(&pmu->lock);
++		return -EOPNOTSUPP;
++	}
++	*temp_c = pmu->fan_zero_rpm_c;
++	mutex_unlock(&pmu->lock);
++	return 0;
++}
++
++int
++gp102_pmu_fan_zero_rpm_set(struct nvkm_pmu *base, u32 temp_c)
++{
++	struct gp102_pmu *pmu;
++	struct nvkm_device *device;
++	u32 *obj_fan_policy;
++	u32 policy_words, ctl, seq, i;
++	int ret;
++
++	if (temp_c && (temp_c < GP102_FAN_ZERO_RPM_MIN_C ||
++		       temp_c > GP102_FAN_ZERO_RPM_MAX_C))
++		return -EINVAL;
++	if (!gp102_pmu_is_alive(base))
++		return -EOPNOTSUPP;
++
++	pmu = gp102_pmu(base);
++	device = base->subdev.device;
++	obj_fan_policy = kcalloc(GP102_FAN_POLICY_WORDS, sizeof(u32),
++				 GFP_KERNEL);
++	if (!obj_fan_policy)
++		return -ENOMEM;
++
++	mutex_lock(&pmu->lock);
++	if (READ_ONCE(pmu->stopping) || !pmu->fan_inited ||
++	    !gp102_pmu_alive_locked(pmu)) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	memcpy(obj_fan_policy, pmu->fan_policy_base,
++	       sizeof(pmu->fan_policy_base));
++	gp102_pmu_fan_policy_apply_zero_rpm(obj_fan_policy, temp_c);
++	policy_words = 4 + min_t(u32, obj_fan_policy[1],
++				 GP102_MAX_FAN_POLICIES) * 28;
++
++	nvkm_kmap(pmu->super_surface);
++	for (i = 0; i < policy_words; i++)
++		nvkm_wo32(pmu->super_surface,
++			  GP102_PMU_R580_SS_OFFSET_FAN_POLICY + i * 4,
++			  obj_fan_policy[i]);
++	nvkm_done(pmu->super_surface);
++	nvkm_wr32(device, 0x70000, 1);
++	nvkm_rd32(device, 0x70000);
++
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x98, 0x00010c12, 0x00001200,
++			     0x00000017, 0, 0, "FAN_POLICY_SET");
++	if (!ret) {
++		pmu->fan_zero_rpm_c = temp_c;
++		pmu->fan_zero_rpm_seeded = true;
++	}
++out:
++	mutex_unlock(&pmu->lock);
++	kfree(obj_fan_policy);
++	if (!ret) {
++		if (temp_c)
++			nvkm_info(&base->subdev,
++				  "PMU FAN_POLICY zero-rpm set to <=%uC (stop<%uC)\n",
++				  temp_c, temp_c - GP102_FAN_ZERO_RPM_HYST_C);
++		else
++			nvkm_info(&base->subdev,
++				  "PMU FAN_POLICY zero-rpm restored to stock VBIOS\n");
++	}
++	return ret;
++}
+-- 
+2.47.3
+

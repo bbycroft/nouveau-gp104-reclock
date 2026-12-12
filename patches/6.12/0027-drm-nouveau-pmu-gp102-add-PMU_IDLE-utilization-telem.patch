@@ -1,0 +1,752 @@
+From 23041174451e9c4c28c9a24c5dfd9f940d6c38b0 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:59 +1300
+Subject: [PATCH 27/41] drm/nouveau/pmu/gp102: add PMU_IDLE utilization
+ telemetry, gpu_busy_percent, and debugfs
+
+Configure unused NV_PPWR_PMU_IDLE hardware counter slots 0 (GR | CE0-2
+busy), 1 (FB / memory-controller busy), and 7 (ALWAYS 540 MHz reference)
+behind a single-owner spinlock (idle_lock) that accumulates monotonic
+64-bit tick counters and detects >3.8 s 31-bit counter saturation.
+
+Expose:
+- World-readable (0444) PCI sysfs gpu_busy_percent diffed over >=50 ms
+  windows and guarded by pm_runtime_get_if_active() (returning 0 when
+  suspended or dormant).
+- DRM debugfs "activity" with engine/FB masks, deltas, monotonic tick
+  totals, window/sample age, and validity state.
+- DRM debugfs "clk_status" with mode, pstate, requested/ceiling/effective/
+  observed clocks, NVVDD, board power, power cap, DOMGRP clamp telemetry,
+  and RG display underflow count.
+---
+ include/nvkm/subdev/pmu.h    |  36 ++++++
+ nouveau_debugfs.c            | 125 +++++++++++++++++++
+ nouveau_drm.c                |  32 +++++
+ nouveau_drv.h                |   1 +
+ nvkm/subdev/pmu/Kbuild       |   1 +
+ nvkm/subdev/pmu/gp102.c      |   3 +
+ nvkm/subdev/pmu/gp102.h      |  33 +++++
+ nvkm/subdev/pmu/gp102_clk.c  |  50 +++++++-
+ nvkm/subdev/pmu/gp102_dvfs.c | 231 +++++++++++++++++++++++++++++++++++
+ 9 files changed, 509 insertions(+), 3 deletions(-)
+ create mode 100644 nvkm/subdev/pmu/gp102_dvfs.c
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index f6321b5..d108699 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -67,8 +67,44 @@ u32 gp102_pmu_max_gpc_khz(struct nvkm_pmu *pmu);
+ bool gp102_pmu_mclk_supported(struct nvkm_pmu *pmu, u32 khz);
+ int gp102_pmu_mclk_set(struct nvkm_pmu *pmu, u32 khz);
+ int gp102_pmu_gpc_set(struct nvkm_pmu *pmu, u32 khz);
++struct gp102_pmu_activity {
++	u32 engine_mask;
++	u32 engine_mask1;
++	u32 fb_mask;
++	u32 busy_delta;
++	u32 fb_busy_delta;
++	u32 total_delta;
++	u64 busy_total_ticks;
++	u64 fb_total_ticks;
++	u64 clk_total_ticks;
++	u64 window_ns;
++	u64 sample_age_ns;
++	bool valid;
++	bool dvfs_active;
++};
++
++struct gp102_pmu_clk_status {
++	u32 req_gpc_khz;
++	u32 pmu_ceiling_khz;
++	u32 eff_gpc_khz;
++	u32 cur_gpc_khz;
++	u32 power_cap_mw;
++	bool clamp_active;
++	u64 clamp_count;
++	u64 clamp_time_ns;
++	u64 domgrp_events;
++	u32 last_domgrp0_pstate;
++	u32 last_domgrp0_gpc2_khz;
++	u32 last_domgrp1_pstate;
++	u32 last_domgrp1_gpc2_khz;
++	u64 rg_underflows;
++};
++
+ int gp102_pmu_power_cap_get(struct nvkm_pmu *pmu, u32 *cur_mw, u32 *min_mw, u32 *max_mw);
+ int gp102_pmu_power_cap_set(struct nvkm_pmu *pmu, u32 cap_mw);
++int gp102_pmu_activity_get(struct nvkm_pmu *pmu, struct gp102_pmu_activity *act);
++int gp102_pmu_gpu_busy_percent(struct nvkm_pmu *pmu, u32 *pct);
++int gp102_pmu_clk_status_get(struct nvkm_pmu *pmu, struct gp102_pmu_clk_status *st);
+ int gp102_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gp10b_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_debugfs.c b/drivers/gpu/drm/nouveau/nouveau_debugfs.c
+index e83db05..c62e2bf 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_debugfs.c
++++ b/drivers/gpu/drm/nouveau/nouveau_debugfs.c
+@@ -31,6 +31,9 @@
+ #include <linux/debugfs.h>
+ #include <nvif/class.h>
+ #include <nvif/if0001.h>
++#include <nvkm/subdev/iccsense.h>
++#include <nvkm/subdev/pmu.h>
++#include <nvkm/subdev/volt.h>
+ #include "nouveau_debugfs.h"
+ #include "nouveau_drv.h"
+ 
+@@ -249,9 +252,131 @@ static const struct file_operations nouveau_pstate_fops = {
+ 	.release = single_release,
+ };
+ 
++static int
++nouveau_debugfs_activity(struct seq_file *m, void *data)
++{
++	struct drm_info_node *node = m->private;
++	struct nouveau_drm *drm = nouveau_drm(node->minor->dev);
++	struct gp102_pmu_activity act;
++	int ret;
++
++	ret = pm_runtime_get_sync(drm->dev->dev);
++	if (ret < 0 && ret != -EACCES) {
++		pm_runtime_put_autosuspend(drm->dev->dev);
++		return ret;
++	}
++
++	ret = gp102_pmu_activity_get(nvxx_device(drm)->pmu, &act);
++	pm_runtime_mark_last_busy(drm->dev->dev);
++	pm_runtime_put_autosuspend(drm->dev->dev);
++	if (ret)
++		return ret;
++
++	seq_printf(m, "engine_mask: 0x%08x (gr|ce0-2)\n", act.engine_mask);
++	seq_printf(m, "engine_mask1: 0x%08x\n", act.engine_mask1);
++	seq_printf(m, "busy_delta: %u\n", act.busy_delta);
++	seq_printf(m, "total_delta: %u\n", act.total_delta);
++	seq_printf(m, "window_ns: %llu\n", act.window_ns);
++	seq_printf(m, "sample_age_ns: %llu\n", act.sample_age_ns);
++	seq_printf(m, "valid: %u\n", act.valid ? 1 : 0);
++	seq_printf(m, "dvfs_active: %u\n", act.dvfs_active ? 1 : 0);
++	seq_printf(m, "busy_total_ticks: %llu\n", act.busy_total_ticks);
++	seq_printf(m, "clk_total_ticks: %llu\n", act.clk_total_ticks);
++	seq_printf(m, "fb_mask: 0x%08x (fb)\n", act.fb_mask);
++	seq_printf(m, "fb_busy_delta: %u\n", act.fb_busy_delta);
++	seq_printf(m, "fb_total_ticks: %llu\n", act.fb_total_ticks);
++	return 0;
++}
++
++static int
++nouveau_debugfs_clk_status(struct seq_file *m, void *data)
++{
++	struct drm_info_node *node = m->private;
++	struct nouveau_drm *drm = nouveau_drm(node->minor->dev);
++	struct nvkm_clk *clk = nvxx_clk(drm);
++	struct nvkm_volt *volt = nvxx_volt(drm);
++	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
++	struct gp102_pmu_clk_status st;
++	int ret, gpc_obs = -ENODEV, mem_obs = -ENODEV, nvvdd_uv = -ENODEV;
++	int power_uw = -ENODEV, ustate = -1, pstate_idx = -1, pstate_id = -1;
++	const char *mode = "unknown";
++
++	ret = pm_runtime_get_sync(drm->dev->dev);
++	if (ret < 0 && ret != -EACCES) {
++		pm_runtime_put_autosuspend(drm->dev->dev);
++		return ret;
++	}
++
++	ret = gp102_pmu_clk_status_get(nvxx_device(drm)->pmu, &st);
++	if (!ret) {
++		if (clk) {
++			struct nvkm_pstate *ps;
++			int idx = 0;
++
++			gpc_obs = nvkm_clk_read(clk, nv_clk_src_gpc);
++			mem_obs = nvkm_clk_read(clk, nv_clk_src_mem);
++			ustate = clk->pwrsrc ? READ_ONCE(clk->ustate_ac) :
++					       READ_ONCE(clk->ustate_dc);
++			if (ustate == -2)
++				mode = "auto";
++			else if (ustate == -1)
++				mode = "boot";
++			else
++				mode = "manual";
++			pstate_idx = clk->pstate;
++			list_for_each_entry(ps, &clk->states, head) {
++				if (idx++ == pstate_idx) {
++					pstate_id = ps->pstate;
++					break;
++				}
++			}
++		}
++		if (volt)
++			nvvdd_uv = nvkm_volt_get(volt);
++		if (iccsense && iccsense->data_valid && !list_empty(&iccsense->rails))
++			power_uw = nvkm_iccsense_read_all(iccsense);
++	}
++
++	pm_runtime_mark_last_busy(drm->dev->dev);
++	pm_runtime_put_autosuspend(drm->dev->dev);
++	if (ret)
++		return ret;
++
++	seq_printf(m, "mode: %s\n", mode);
++	if (pstate_id >= 0)
++		seq_printf(m, "pstate: 0x%02x (idx %d)\n", pstate_id, pstate_idx);
++	else
++		seq_printf(m, "pstate: -- (idx %d)\n", pstate_idx);
++	seq_printf(m, "gpc_req_khz: %u\n", st.req_gpc_khz);
++	seq_printf(m, "gpc_pmu_ceiling_khz: %u\n", st.pmu_ceiling_khz);
++	seq_printf(m, "gpc_eff_khz: %u\n", st.eff_gpc_khz);
++	seq_printf(m, "gpc_cur_khz: %u\n", st.cur_gpc_khz);
++	if (gpc_obs >= 0)
++		seq_printf(m, "gpc_obs_khz: %d\n", gpc_obs);
++	if (mem_obs >= 0)
++		seq_printf(m, "mclk_obs_khz: %d\n", mem_obs);
++	if (nvvdd_uv >= 0)
++		seq_printf(m, "nvvdd_uv: %d\n", nvvdd_uv);
++	if (power_uw >= 0)
++		seq_printf(m, "power_mw: %d\n", power_uw / 1000);
++	seq_printf(m, "power_cap_mw: %u\n", st.power_cap_mw);
++	seq_printf(m, "pmu_clamped: %u\n", st.clamp_active ? 1 : 0);
++	seq_printf(m, "clamp_count: %llu\n", st.clamp_count);
++	seq_printf(m, "clamp_time_ns: %llu\n", st.clamp_time_ns);
++	seq_printf(m, "domgrp_events: %llu\n", st.domgrp_events);
++	seq_printf(m, "domgrp0: pstate=%u gpc2_khz=%u\n",
++		   st.last_domgrp0_pstate, st.last_domgrp0_gpc2_khz);
++	seq_printf(m, "domgrp1: pstate=%u gpc2_khz=%u\n",
++		   st.last_domgrp1_pstate, st.last_domgrp1_gpc2_khz);
++	seq_printf(m, "rg_underflows: %llu\n", st.rg_underflows);
++	return 0;
++}
++
+ static struct drm_info_list nouveau_debugfs_list[] = {
+ 	{ "vbios.rom",  nouveau_debugfs_vbios_image, 0, NULL },
+ 	{ "strap_peek", nouveau_debugfs_strap_peek, 0, NULL },
++	{ "activity",   nouveau_debugfs_activity, 0, NULL },
++	{ "clk_status", nouveau_debugfs_clk_status, 0, NULL },
+ 	DRM_DEBUGFS_GPUVA_INFO(nouveau_debugfs_gpuva, NULL),
+ };
+ #define NOUVEAU_DEBUGFS_ENTRIES ARRAY_SIZE(nouveau_debugfs_list)
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index df29423..1a2841a 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -44,6 +44,7 @@
+ #include <core/option.h>
+ #include <core/pci.h>
+ #include <core/tegra.h>
++#include <subdev/pmu.h>
+ 
+ #include <nvif/driver.h>
+ #include <nvif/fifo.h>
+@@ -556,6 +557,30 @@ nouveau_parent = {
+ 	.errorf = nouveau_drm_errorf,
+ };
+ 
++static ssize_t
++gpu_busy_percent_show(struct device *d, struct device_attribute *attr, char *buf)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(d);
++	u32 pct = 0;
++	int rpm, ret;
++
++	if (!drm || !drm->dev)
++		return -ENODEV;
++
++	rpm = pm_runtime_get_if_active(d);
++	if (rpm <= 0)
++		return sysfs_emit(buf, "0\n");
++
++	ret = gp102_pmu_gpu_busy_percent(nvxx_device(drm)->pmu, &pct);
++	pm_runtime_mark_last_busy(d);
++	pm_runtime_put_autosuspend(d);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", pct);
++}
++static DEVICE_ATTR_RO(gpu_busy_percent);
++
+ static void
+ nouveau_drm_device_fini(struct nouveau_drm *drm)
+ {
+@@ -571,6 +596,10 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
+ 	nouveau_led_fini(dev);
+ 	nouveau_dmem_fini(drm);
+ 	nouveau_svm_fini(drm);
++	if (drm->has_gpu_busy_sysfs) {
++		device_remove_file(dev->dev, &dev_attr_gpu_busy_percent);
++		drm->has_gpu_busy_sysfs = false;
++	}
+ 	nouveau_hwmon_fini(dev);
+ 	nouveau_debugfs_fini(drm);
+ 
+@@ -657,6 +686,9 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
+ 
+ 	nouveau_debugfs_init(drm);
+ 	nouveau_hwmon_init(dev);
++	if (gp102_pmu_is_alive(nvxx_device(drm)->pmu) &&
++	    !device_create_file(dev->dev, &dev_attr_gpu_busy_percent))
++		drm->has_gpu_busy_sysfs = true;
+ 	nouveau_svm_init(drm);
+ 	nouveau_dmem_init(drm);
+ 	nouveau_led_init(dev);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index c5a9012..8e8f741 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -302,6 +302,7 @@ struct nouveau_drm {
+ 	/* power management */
+ 	struct nouveau_hwmon *hwmon;
+ 	struct nouveau_debugfs *debugfs;
++	bool has_gpu_busy_sysfs;
+ 
+ 	/* led management */
+ 	struct nouveau_led *led;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
+index cf66795..faa3129 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
+@@ -14,6 +14,7 @@ nvkm-y += nvkm/subdev/pmu/gm20b.o
+ nvkm-y += nvkm/subdev/pmu/gp102.o
+ nvkm-y += nvkm/subdev/pmu/gp102_therm.o
+ nvkm-y += nvkm/subdev/pmu/gp102_mclk.o
++nvkm-y += nvkm/subdev/pmu/gp102_dvfs.o
+ nvkm-y += nvkm/subdev/pmu/gp102_clk.o
+ nvkm-y += nvkm/subdev/pmu/gp102_power.o
+ nvkm-y += nvkm/subdev/pmu/gp10b.o
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index 8225b8c..fbfe41b 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -1271,6 +1271,7 @@ gp102_pmu_boot_late(struct nvkm_pmu *base)
+ 	}
+ 	mutex_unlock(&pmu->lock);
+ 	pmu->fan_inited = false;
++	gp102_pmu_idle_init(pmu);
+ 	gp102_pmu_fan_init(pmu);
+ 	if (pmu->fan_inited && device->clk && device->clk->state_nr > 0) {
+ 		struct nvkm_clk *clk = device->clk;
+@@ -1312,6 +1313,7 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 	int g;
+ 
+ 	WRITE_ONCE(pmu->stopping, true);
++	gp102_pmu_idle_fini(pmu);
+ 	cancel_work_sync(&pmu->fan_work);
+ 	cancel_work_sync(&pmu->msg_work);
+ 	cancel_work_sync(&pmu->tdp_work);
+@@ -1479,6 +1481,7 @@ gp102_pmu_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 	mutex_init(&pmu->lock);
+ 	mutex_init(&pmu->gpc_lock);
+ 	spin_lock_init(&pmu->fan_lock);
++	spin_lock_init(&pmu->idle_lock);
+ 	spin_lock_init(&pmu->clamp_lock);
+ 	init_completion(&pmu->msg_done);
+ 	INIT_WORK(&pmu->fan_work, gp102_pmu_fan_work);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index 9ca1e07..fb3f9a3 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -23,6 +23,20 @@
+ #define NV_PFALCON_FALCON_OS            0x080
+ #define NV_PFALCON_FALCON_CPUCTL        0x100
+ #define NV_PFALCON_FALCON_BOOTVEC       0x104
++#define NV_PPWR_PMU_IDLE_MASK(i)        (0x504 + (i) * 0x10)
++#define NV_PPWR_PMU_IDLE_COUNT(i)       (0x508 + (i) * 0x10)
++#define NV_PPWR_PMU_IDLE_CTRL(i)        (0x50c + (i) * 0x10)
++#define NV_PPWR_PMU_IDLE_MASK_1(i)      (0xa34 + (i) * 0x08)
++#define NV_PPWR_PMU_IDLE_MASK_GR_CE     0x00380001
++#define NV_PPWR_PMU_IDLE_MASK1_GR_CE    0x00100000
++#define NV_PPWR_PMU_IDLE_MASK_FB        0x00000080
++#define NV_PPWR_PMU_IDLE_COUNT_RESET    BIT(31)
++#define NV_PPWR_PMU_IDLE_COUNT_VAL_MASK 0x7fffffff
++#define NV_PPWR_PMU_IDLE_CTRL_BUSY      0x00000002
++#define NV_PPWR_PMU_IDLE_CTRL_ALWAYS    0x00000003
++#define GP102_DVFS_BUSY_SLOT            0
++#define GP102_DVFS_FB_SLOT              1
++#define GP102_DVFS_CLK_SLOT             7
+ #define GP102_DVFS_P8_MAX_KHZ           607500
+ #define GP102_DVFS_P0_MAX_KHZ           1733906
+ #define GP102_DVFS_MAX_NDIV             160 /* 2025.0 MHz default NAFLL ceiling */
+@@ -186,10 +200,25 @@ struct gp102_pmu {
+ 	u32 vf_p0_knee_gpc_khz;
+ 	ktime_t vf_last_query;
+ 	spinlock_t fan_lock;
++	spinlock_t idle_lock;
+ 	spinlock_t clamp_lock;
+ 	struct work_struct fan_work;
+ 	struct work_struct msg_work;
+ 	struct work_struct tdp_work;
++	bool idle_inited;
++	u64 idle_busy_ticks;
++	u64 idle_fb_ticks;
++	u64 idle_total_ticks;
++	u64 sysfs_prev_busy_ticks;
++	u64 sysfs_prev_total_ticks;
++	u32 sysfs_last_pct;
++	bool sysfs_have_prev;
++	ktime_t idle_last_harvest;
++	u32 idle_last_busy;
++	u32 idle_last_fb;
++	u32 idle_last_total;
++	u64 idle_last_window_ns;
++	bool idle_last_valid;
+ 	u32 req_gpc_khz;
+ 	u32 eff_gpc_khz;
+ 	u32 cur_gpc_khz;
+@@ -282,4 +311,8 @@ void gp102_pmu_find_sync_head(struct nvkm_device *device,
+ u32 gp102_pmu_mclk_cur(struct nvkm_device *device);
+ bool gp102_pmu_mclk_fini(struct gp102_pmu *pmu);
+ 
++/* PMU_IDLE accounting and DVFS governor (gp102_dvfs.c) */
++void gp102_pmu_idle_init(struct gp102_pmu *pmu);
++void gp102_pmu_idle_fini(struct gp102_pmu *pmu);
++
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+index 0f9cdac..3b03994 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+@@ -117,7 +117,6 @@ gp102_pmu_vf_target_uv(struct nvkm_pmu *base, u32 gpc_khz, u32 mclk_khz)
+ 	return uv;
+ }
+ 
+-
+ u32
+ gp102_pmu_mclk_min_uv(struct nvkm_pmu *base)
+ {
+@@ -143,7 +142,6 @@ gp102_pmu_max_gpc_khz(struct nvkm_pmu *base)
+ 	return max_gpc ?: GP102_DVFS_P0_MAX_KHZ;
+ }
+ 
+-/* Pascal AVFS NAFLL domains: up to 6 GPCs (filtered by active fuse mask) + SYS + XBAR */
+ 
+ static bool
+ gp102_vfield_lookup(struct nvkm_bios *bios, u8 field_id,
+@@ -1378,6 +1376,41 @@ gp102_pmu_clamp_update(struct gp102_pmu *pmu, u32 eff_khz, bool active)
+ 	spin_unlock_irqrestore(&pmu->clamp_lock, flags);
+ }
+ 
++int
++gp102_pmu_clk_status_get(struct nvkm_pmu *base, struct gp102_pmu_clk_status *st)
++{
++	struct gp102_pmu *pmu;
++	unsigned long flags;
++	u64 total_ns;
++
++	if (!st)
++		return -EINVAL;
++	if (!gp102_pmu_is_alive(base))
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++	spin_lock_irqsave(&pmu->clamp_lock, flags);
++	st->req_gpc_khz = READ_ONCE(pmu->req_gpc_khz);
++	st->pmu_ceiling_khz = READ_ONCE(pmu->tdp_gpc_cap_khz);
++	st->eff_gpc_khz = pmu->eff_gpc_khz;
++	st->cur_gpc_khz = READ_ONCE(pmu->cur_gpc_khz);
++	st->power_cap_mw = pmu->pwr_cfg.valid ? READ_ONCE(pmu->pwr_cfg.cur_mw) : 0;
++	st->clamp_active = pmu->clamp_active;
++	st->clamp_count = pmu->clamp_count;
++	total_ns = pmu->clamp_total_ns;
++	if (pmu->clamp_active && pmu->clamp_since)
++		total_ns += (u64)ktime_to_ns(ktime_sub(ktime_get(), pmu->clamp_since));
++	st->clamp_time_ns = total_ns;
++	st->domgrp_events = pmu->domgrp_events;
++	st->last_domgrp0_pstate = pmu->last_domgrp0_pstate;
++	st->last_domgrp0_gpc2_khz = pmu->last_domgrp0_gpc2_khz;
++	st->last_domgrp1_pstate = pmu->last_domgrp1_pstate;
++	st->last_domgrp1_gpc2_khz = pmu->last_domgrp1_gpc2_khz;
++	st->rg_underflows = atomic64_read(&pmu->rg_underflows);
++	spin_unlock_irqrestore(&pmu->clamp_lock, flags);
++	return 0;
++}
++
+ void
+ gp102_pmu_vf_refresh_maybe(struct gp102_pmu *pmu)
+ {
+@@ -1535,6 +1568,13 @@ gp102_pmu_gpc_prog_locked(struct gp102_pmu *pmu, u32 khz, bool adjust_volt)
+ 
+ 	mutex_lock(&pmu->lock);
+ 	eff_khz = gpc_khz;
++	if (pmu->tdp_gpc_cap_khz && pmu->tdp_gpc_cap_khz < eff_khz &&
++	    eff_khz > GP102_DVFS_P8_MAX_KHZ) {
++		u32 cap = max_t(u32, pmu->tdp_gpc_cap_khz, GP102_DVFS_P8_MAX_KHZ);
++
++		ndiv = clamp_t(u32, (cap * 32) / 405000, 48, max_ndiv);
++		eff_khz = (ndiv * 405000) / 32;
++	}
+ 	if (eff_khz > 607500 && (!gp102_pmu_alive_locked(pmu) || !pmu->fan_inited)) {
+ 		mutex_unlock(&pmu->lock);
+ 		nvkm_error(&base->subdev, "refusing GPC boost without PMU fan control\n");
+@@ -1560,6 +1600,9 @@ gp102_pmu_gpc_prog_locked(struct gp102_pmu *pmu, u32 khz, bool adjust_volt)
+ 	pmu->req_gpc_khz = gpc_khz;
+ 	if (device->chipset == 0x134 && gp102_pmu_alive_locked(pmu) &&
+ 	    !gp102_pmu_clk_inject_locked(pmu, eff_khz, xbar_khz, sys_khz)) {
++		bool clamped = pmu->tdp_gpc_cap_khz && eff_khz < gpc_khz;
++
++		gp102_pmu_clamp_update(pmu, eff_khz, clamped);
+ 		mutex_unlock(&pmu->lock);
+ 		goto out_volt;
+ 	}
+@@ -1578,6 +1621,7 @@ gp102_pmu_gpc_prog_locked(struct gp102_pmu *pmu, u32 khz, bool adjust_volt)
+ 		nvkm_wr32(device, bases[i] + 0x58, val);
+ 	}
+ 	WRITE_ONCE(pmu->cur_gpc_khz, eff_khz);
++	gp102_pmu_clamp_update(pmu, eff_khz, pmu->tdp_gpc_cap_khz && eff_khz < gpc_khz);
+ 	mutex_unlock(&pmu->lock);
+ 
+ out_volt:
+@@ -1609,12 +1653,12 @@ gp102_pmu_gpc_clamp_for_mclk_locked(struct gp102_pmu *pmu)
+ 	mutex_lock(&pmu->lock);
+ 	if (pmu->req_gpc_khz > 607500) {
+ 		pmu->req_gpc_khz = 607500;
++		gp102_pmu_clamp_update(pmu, pmu->cur_gpc_khz, false);
+ 	}
+ 	mutex_unlock(&pmu->lock);
+ 	return 0;
+ }
+ 
+-
+ int
+ gp102_pmu_gpc_set(struct nvkm_pmu *base, u32 khz)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
+new file mode 100644
+index 0000000..1b03039
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_dvfs.c
+@@ -0,0 +1,231 @@
++// SPDX-License-Identifier: MIT
++#include "gp102.h"
++
++#include <core/option.h>
++#include <linux/jiffies.h>
++#include <linux/math64.h>
++#include <subdev/clk.h>
++
++#define GP102_IDLE_MIN_HARVEST_NS       (5ULL * NSEC_PER_MSEC)
++#define GP102_IDLE_MAX_VALID_WINDOW_NS  3800000000ULL /* < 2^31 / 540 MHz (~3.977 s) */
++
++static void
++gp102_pmu_idle_reset_hw(struct gp102_pmu *pmu)
++{
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_BUSY_SLOT),
++			 NV_PPWR_PMU_IDLE_COUNT_RESET);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_FB_SLOT),
++			 NV_PPWR_PMU_IDLE_COUNT_RESET);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_CLK_SLOT),
++			 NV_PPWR_PMU_IDLE_COUNT_RESET);
++}
++
++static bool
++gp102_pmu_idle_harvest(struct gp102_pmu *pmu, u64 min_interval_ns,
++		       struct gp102_pmu_activity *out)
++{
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	unsigned long flags;
++	ktime_t now;
++	u64 elapsed_ns;
++	u32 busy, fb, total;
++	bool valid;
++
++	spin_lock_irqsave(&pmu->idle_lock, flags);
++	if (!pmu->idle_inited || READ_ONCE(pmu->stopping) ||
++	    falcon->user != &pmu->base.subdev) {
++		spin_unlock_irqrestore(&pmu->idle_lock, flags);
++		return false;
++	}
++
++	now = ktime_get();
++	elapsed_ns = pmu->idle_last_harvest ?
++		     (u64)ktime_to_ns(ktime_sub(now, pmu->idle_last_harvest)) : 0;
++
++	if (!min_interval_ns || !pmu->idle_last_harvest ||
++	    elapsed_ns >= min_interval_ns || !pmu->idle_last_total) {
++		busy = nvkm_falcon_rd32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_BUSY_SLOT)) &
++		       NV_PPWR_PMU_IDLE_COUNT_VAL_MASK;
++		fb = nvkm_falcon_rd32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_FB_SLOT)) &
++		     NV_PPWR_PMU_IDLE_COUNT_VAL_MASK;
++		total = nvkm_falcon_rd32(falcon, NV_PPWR_PMU_IDLE_COUNT(GP102_DVFS_CLK_SLOT)) &
++			NV_PPWR_PMU_IDLE_COUNT_VAL_MASK;
++		gp102_pmu_idle_reset_hw(pmu);
++
++		valid = pmu->idle_last_harvest != 0 &&
++			total > 0 &&
++			total < NV_PPWR_PMU_IDLE_COUNT_VAL_MASK &&
++			elapsed_ns > 0 &&
++			elapsed_ns < GP102_IDLE_MAX_VALID_WINDOW_NS;
++		if (valid) {
++			pmu->idle_busy_ticks += busy;
++			pmu->idle_fb_ticks += fb;
++			pmu->idle_total_ticks += total;
++		}
++		pmu->idle_last_busy = busy;
++		pmu->idle_last_fb = fb;
++		pmu->idle_last_total = total;
++		pmu->idle_last_window_ns = elapsed_ns;
++		pmu->idle_last_valid = valid;
++		pmu->idle_last_harvest = now;
++	}
++
++	if (out) {
++		out->engine_mask = NV_PPWR_PMU_IDLE_MASK_GR_CE;
++		out->engine_mask1 = NV_PPWR_PMU_IDLE_MASK1_GR_CE;
++		out->fb_mask = NV_PPWR_PMU_IDLE_MASK_FB;
++		out->busy_delta = pmu->idle_last_busy;
++		out->fb_busy_delta = pmu->idle_last_fb;
++		out->total_delta = pmu->idle_last_total;
++		out->busy_total_ticks = pmu->idle_busy_ticks;
++		out->fb_total_ticks = pmu->idle_fb_ticks;
++		out->clk_total_ticks = pmu->idle_total_ticks;
++		out->window_ns = pmu->idle_last_window_ns;
++		out->sample_age_ns = (u64)ktime_to_ns(ktime_sub(now, pmu->idle_last_harvest));
++		out->valid = pmu->idle_last_valid;
++		out->dvfs_active = false;
++	}
++	spin_unlock_irqrestore(&pmu->idle_lock, flags);
++	return true;
++}
++
++int
++gp102_pmu_activity_get(struct nvkm_pmu *base, struct gp102_pmu_activity *act)
++{
++	struct gp102_pmu *pmu;
++
++	if (!act)
++		return -EINVAL;
++	if (!gp102_pmu_is_alive(base))
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++	if (!gp102_pmu_idle_harvest(pmu, GP102_IDLE_MIN_HARVEST_NS, act))
++		return -ENODEV;
++	return 0;
++}
++
++int
++gp102_pmu_gpu_busy_percent(struct nvkm_pmu *base, u32 *pct)
++{
++	struct gp102_pmu *pmu;
++	struct gp102_pmu_activity act;
++	unsigned long flags;
++	u32 val;
++
++	if (!pct)
++		return -EINVAL;
++	if (!gp102_pmu_is_alive(base))
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++	if (!gp102_pmu_idle_harvest(pmu, GP102_IDLE_MIN_HARVEST_NS, &act))
++		return -ENODEV;
++
++	spin_lock_irqsave(&pmu->idle_lock, flags);
++	if (pmu->sysfs_have_prev && act.clk_total_ticks > pmu->sysfs_prev_total_ticks) {
++		u64 dtotal = act.clk_total_ticks - pmu->sysfs_prev_total_ticks;
++		u64 dbusy = act.busy_total_ticks >= pmu->sysfs_prev_busy_ticks ?
++			    act.busy_total_ticks - pmu->sysfs_prev_busy_ticks : 0;
++
++		/* Update the sysfs readout once >=50 ms (27M ticks @ 540 MHz) has
++		 * accumulated so fast back-to-back readers cannot alias frame phase.
++		 */
++		if (dtotal >= 27000000ULL) {
++			val = min_t(u32, 100, (u32)div64_u64(dbusy * 100 + dtotal / 2, dtotal));
++			pmu->sysfs_prev_busy_ticks = act.busy_total_ticks;
++			pmu->sysfs_prev_total_ticks = act.clk_total_ticks;
++			pmu->sysfs_last_pct = val;
++		}
++		*pct = pmu->sysfs_last_pct;
++	} else if (!act.valid) {
++		pmu->sysfs_prev_busy_ticks = act.busy_total_ticks;
++		pmu->sysfs_prev_total_ticks = act.clk_total_ticks;
++		pmu->sysfs_last_pct = 0;
++		pmu->sysfs_have_prev = true;
++		*pct = 0;
++	} else {
++		val = act.total_delta ?
++		      min_t(u32, 100,
++			    (u32)div64_u64((u64)act.busy_delta * 100 + act.total_delta / 2,
++					   act.total_delta)) : 0;
++		pmu->sysfs_prev_busy_ticks = act.busy_total_ticks;
++		pmu->sysfs_prev_total_ticks = act.clk_total_ticks;
++		pmu->sysfs_last_pct = val;
++		pmu->sysfs_have_prev = true;
++		*pct = val;
++	}
++	spin_unlock_irqrestore(&pmu->idle_lock, flags);
++	return 0;
++}
++
++void
++gp102_pmu_idle_init(struct gp102_pmu *pmu)
++{
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	unsigned long flags;
++
++	spin_lock_irqsave(&pmu->idle_lock, flags);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_MASK(GP102_DVFS_BUSY_SLOT),
++			 NV_PPWR_PMU_IDLE_MASK_GR_CE);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_MASK_1(GP102_DVFS_BUSY_SLOT),
++			 NV_PPWR_PMU_IDLE_MASK1_GR_CE);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_CTRL(GP102_DVFS_BUSY_SLOT),
++			 NV_PPWR_PMU_IDLE_CTRL_BUSY);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_MASK(GP102_DVFS_FB_SLOT),
++			 NV_PPWR_PMU_IDLE_MASK_FB);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_MASK_1(GP102_DVFS_FB_SLOT), 0);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_CTRL(GP102_DVFS_FB_SLOT),
++			 NV_PPWR_PMU_IDLE_CTRL_BUSY);
++	nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_CTRL(GP102_DVFS_CLK_SLOT),
++			 NV_PPWR_PMU_IDLE_CTRL_ALWAYS);
++	gp102_pmu_idle_reset_hw(pmu);
++	pmu->idle_busy_ticks = 0;
++	pmu->idle_fb_ticks = 0;
++	pmu->idle_total_ticks = 0;
++	pmu->sysfs_prev_busy_ticks = 0;
++	pmu->sysfs_prev_total_ticks = 0;
++	pmu->sysfs_last_pct = 0;
++	pmu->sysfs_have_prev = false;
++	pmu->idle_last_busy = 0;
++	pmu->idle_last_fb = 0;
++	pmu->idle_last_total = 0;
++	pmu->idle_last_window_ns = 0;
++	pmu->idle_last_valid = false;
++	pmu->idle_last_harvest = ktime_get();
++	pmu->idle_inited = true;
++	spin_unlock_irqrestore(&pmu->idle_lock, flags);
++}
++
++void
++gp102_pmu_idle_fini(struct gp102_pmu *pmu)
++{
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	unsigned long flags;
++
++	spin_lock_irqsave(&pmu->idle_lock, flags);
++	pmu->idle_inited = false;
++	if (falcon->user == &pmu->base.subdev) {
++		nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_CTRL(GP102_DVFS_BUSY_SLOT), 0);
++		nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_MASK(GP102_DVFS_BUSY_SLOT), 0);
++		nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_MASK_1(GP102_DVFS_BUSY_SLOT), 0);
++		nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_CTRL(GP102_DVFS_FB_SLOT), 0);
++		nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_MASK(GP102_DVFS_FB_SLOT), 0);
++		nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_MASK_1(GP102_DVFS_FB_SLOT), 0);
++		nvkm_falcon_wr32(falcon, NV_PPWR_PMU_IDLE_CTRL(GP102_DVFS_CLK_SLOT), 0);
++	}
++	pmu->idle_last_harvest = 0;
++	pmu->idle_last_busy = 0;
++	pmu->idle_last_fb = 0;
++	pmu->idle_last_total = 0;
++	pmu->idle_last_window_ns = 0;
++	pmu->idle_last_valid = false;
++	pmu->sysfs_prev_busy_ticks = 0;
++	pmu->sysfs_prev_total_ticks = 0;
++	pmu->sysfs_last_pct = 0;
++	pmu->sysfs_have_prev = false;
++	spin_unlock_irqrestore(&pmu->idle_lock, flags);
++}
++
+-- 
+2.47.3
+

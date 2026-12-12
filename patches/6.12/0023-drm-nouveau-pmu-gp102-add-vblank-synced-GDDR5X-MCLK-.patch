@@ -1,0 +1,1388 @@
+From a61df35020bdc85e9944015f2b4e1f89631dc813 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Mon, 7 Dec 2026 21:23:59 +1300
+Subject: [PATCH 23/41] drm/nouveau/pmu/gp102: add vblank-synced GDDR5X MCLK
+ SEQ engine and 10 Gbps profile
+
+Implement PMU SEQ script generation and execution (gp102_pmu_seq_run(),
+gp102_pmu_mclk_set()) for GP104 10 Gbps GDDR5X MCLK transitions
+(405 / 810 / 5005 MHz) serialized under pmu->gpc_lock with:
+- Opcode-aware VBIOS RAMCFG timing overlay walking SEQ_OP_WR_BURST (0x21)
+  packets within the 448-dword PMU SRAM script buffer.
+- Pre-FB_STOP FBVDDQ GPIO ramp, host coarse scanline pre-sleep (~1 ms
+  before vblank), and PMU SEQ_OP_POLL (0x15) on NV_PDISP_RG_STATUS
+  leading vblank edge immediately before FB_STOP(1), plus sticky RG
+  underflow tracking (0x616308 bit 4).
+- GPC <= 607.5 MHz clamping across retraining, FBPA training polls, live
+  MCLK readback verification after every hop, minimum safe NVVDD
+  retention on partial hop or teardown failure, and strict validation
+  for the 10 Gbps GP104 GDDR5X profile.
+---
+ include/nvkm/subdev/pmu.h    |    2 +
+ nvkm/subdev/pmu/Kbuild       |    1 +
+ nvkm/subdev/pmu/gp102.c      |   29 +-
+ nvkm/subdev/pmu/gp102.h      |   30 +-
+ nvkm/subdev/pmu/gp102_clk.c  |   21 +
+ nvkm/subdev/pmu/gp102_mclk.c | 1162 ++++++++++++++++++++++++++++++++++
+ 6 files changed, 1225 insertions(+), 20 deletions(-)
+ create mode 100644 nvkm/subdev/pmu/gp102_mclk.c
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index 252f202..f6531f2 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -64,6 +64,8 @@ u32 gp102_pmu_mclk_target_uv(struct nvkm_pmu *pmu, u32 khz);
+ u32 gp102_pmu_vf_target_uv(struct nvkm_pmu *pmu, u32 gpc_khz, u32 mclk_khz);
+ u32 gp102_pmu_mclk_min_uv(struct nvkm_pmu *pmu);
+ u32 gp102_pmu_max_gpc_khz(struct nvkm_pmu *pmu);
++bool gp102_pmu_mclk_supported(struct nvkm_pmu *pmu, u32 khz);
++int gp102_pmu_mclk_set(struct nvkm_pmu *pmu, u32 khz);
+ int gp102_pmu_gpc_set(struct nvkm_pmu *pmu, u32 khz);
+ int gp102_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gp10b_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
+index 3843230..cf66795 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/Kbuild
+@@ -13,6 +13,7 @@ nvkm-y += nvkm/subdev/pmu/gm200.o
+ nvkm-y += nvkm/subdev/pmu/gm20b.o
+ nvkm-y += nvkm/subdev/pmu/gp102.o
+ nvkm-y += nvkm/subdev/pmu/gp102_therm.o
++nvkm-y += nvkm/subdev/pmu/gp102_mclk.o
+ nvkm-y += nvkm/subdev/pmu/gp102_clk.o
+ nvkm-y += nvkm/subdev/pmu/gp102_power.o
+ nvkm-y += nvkm/subdev/pmu/gp10b.o
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index f258027..460a50c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -396,6 +396,17 @@ gp102_active_gpc_mask(struct nvkm_device *device)
+ 	return mask ?: 0x1;
+ }
+ 
++u32
++gp102_active_fbpa_mask(struct nvkm_device *device)
++{
++	u32 num = clamp_t(u32, nvkm_rd32(device, 0x02243c) & 0x1f, 1, 16);
++	u32 opt = nvkm_rd32(device, 0x021c14);
++	u32 mask = ((1U << num) - 1) & ~opt;
++
++	return mask ?: 0x1;
++}
++
++
+ u32
+ gp102_pmu_cur_seq(struct gp102_pmu *pmu)
+ {
+@@ -967,22 +978,6 @@ gp102_pmu_volt_set(struct nvkm_pmu *base, u32 uv)
+ 	return gp102_pmu_volt_set_uv(pmu, uv);
+ }
+ 
+-u32
+-gp102_pmu_mclk_cur(struct nvkm_device *device)
+-{
+-	u32 mux = nvkm_rd32(device, 0x001373f4) & 0xf;
+-	u32 ref = nvkm_rd32(device, 0x00132024);
+-
+-	if (mux == 2)
+-		return 5005000;
+-	if (mux == 1)
+-		return (ref == 0x00023b01) ? 810000 : 405000;
+-	/* Unexpected mux value: treat conservatively as 5005 MHz so callers
+-	 * never lower NVVDD below a safe floor.
+-	 */
+-	return 5005000;
+-}
+-
+ int
+ gp102_collect_naflls(struct nvkm_device *device, u32 bases[8], int *ngpc_out)
+ {
+@@ -1370,6 +1365,7 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 			   plm_before, plm_after, nvkm_falcon_rd32(falcon, 0x240),
+ 			   nvkm_rd32(device, 0x132024), nvkm_rd32(device, 0x020344));
+ 		pmu->volt_inited = false;
++		pmu->fbpa_banks_inited = false;
+ 		pmu->ls_seq = 0;
+ 		pmu->volt_cfg.valid = false;
+ 		pmu->pwr_cfg.valid = false;
+@@ -1386,6 +1382,7 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 	pmu->vf_gpc_cnt = 0;
+ 	pmu->vf_mclk_cnt = 0;
+ 	pmu->vf_mclk_expected = 0;
++	pmu->fbpa_banks_inited = false;
+ 	pmu->ls_seq = 0;
+ 	pmu->volt_cfg.valid = false;
+ 	pmu->pwr_cfg.valid = false;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index 0df1df7..2b9eee7 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -197,11 +197,15 @@ struct gp102_pmu {
+ 	bool fan_manual;
+ 	u32 fan_manual_pct;
+ 	u32 fan_cooler_base[GP102_FAN_COOLER_WORDS];
++	bool fbpa_banks_inited;
++	s8 mclk_profile_state; /* 0 = unchecked, 1 = matched, -1 = unsupported */
+ 	u32 boot_ref;
+ 	u32 boot_vid1;
+ 	struct gp102_volt_cfg volt_cfg;
+ 	struct gp102_pwr_cfg pwr_cfg;
+ 	u32 user_cap_mw;
++	u32 seq_script[448]; /* PMU DMEM 0x9c00..0xa300 = 0x700 bytes max */
++	atomic64_t rg_underflows;
+ };
+ 
+ /* Core PMU RPC and SuperSurface helpers (gp102.c) */
+@@ -209,6 +213,7 @@ extern const struct nvkm_pmu_func gp102_pmu_func;
+ extern const struct nvkm_pmu_func gp102_pmu_nofw_func;
+ u32 gp102_f32_to_u32(u32 bits);
+ u32 gp102_active_gpc_mask(struct nvkm_device *device);
++u32 gp102_active_fbpa_mask(struct nvkm_device *device);
+ int gp102_collect_naflls(struct nvkm_device *device, u32 bases[8],
+ 			 int *ngpc_out);
+ u32 gp102_pmu_cur_seq(struct gp102_pmu *pmu);
+@@ -223,7 +228,9 @@ void gp102_pmu_mem_wr_u16(struct nvkm_memory *ss, u32 off, u16 val);
+ int gp102_pmu_volt_init_locked(struct gp102_pmu *pmu);
+ int gp102_pmu_volt_set_uv(struct gp102_pmu *pmu, u32 uv);
+ u32 gp102_pmu_eff_max_uv(const struct gp102_pmu *pmu);
+-u32 gp102_pmu_mclk_cur(struct nvkm_device *device);
++
++/* Board power policy and PMGR setup (gp102_power.c) */
++int gp102_pmu_pmgr_init_locked(struct gp102_pmu *pmu);
+ 
+ /* VFE, CLK/NAFLL, and VF curve control (gp102_clk.c) */
+ int gp102_pmu_vfe_clk_init_locked(struct gp102_pmu *pmu);
+@@ -234,12 +241,27 @@ void gp102_pmu_calc_slave_clks(struct gp102_pmu *pmu, u32 gpc_khz,
+ 			       u32 *xbar_khz, u32 *sys_khz);
+ u32 gp102_pmu_max_gpc_ndiv(const struct gp102_pmu *pmu);
+ u32 gp102_pmu_gpc_cur_khz(struct nvkm_pmu *base);
+-
+-/* Board power policy and PMGR setup (gp102_power.c) */
+-int gp102_pmu_pmgr_init_locked(struct gp102_pmu *pmu);
++int gp102_pmu_gpc_clamp_for_mclk_locked(struct gp102_pmu *pmu);
+ 
+ /* Thermal and fan policy (gp102_therm.c) */
+ void gp102_pmu_fan_init(struct gp102_pmu *pmu);
+ void gp102_pmu_fan_work(struct work_struct *work);
+ 
++/* GDDR5X MCLK SEQ, profile gate, and vblank sync (gp102_mclk.c) */
++struct gp102_disp_sync {
++	int head;
++	int active_heads;
++	u32 vtotal;
++	u32 vblanks;
++	u32 vblanke;
++	u32 line_ns;
++	u32 frame_ns;
++	u32 vblank_ns;
++};
++
++void gp102_pmu_find_sync_head(struct nvkm_device *device,
++			      struct gp102_disp_sync *sync);
++u32 gp102_pmu_mclk_cur(struct nvkm_device *device);
++bool gp102_pmu_mclk_fini(struct gp102_pmu *pmu);
++
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+index 6be92dd..f735fa3 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_clk.c
+@@ -1454,6 +1454,27 @@ out_volt:
+ 	return 0;
+ }
+ 
++int
++gp102_pmu_gpc_clamp_for_mclk_locked(struct gp102_pmu *pmu)
++{
++	lockdep_assert_held(&pmu->gpc_lock);
++
++	if (gp102_pmu_gpc_cur_khz(&pmu->base) > 607500)
++		return gp102_pmu_gpc_prog_locked(pmu, 607500, false);
++
++	/* Even when live GPC is already <= 607.5 MHz (e.g. under a TDP cap),
++	 * clamp req_gpc_khz so tdp_work cannot restore an older boost target
++	 * when the cap lifts.
++	 */
++	mutex_lock(&pmu->lock);
++	if (pmu->req_gpc_khz > 607500) {
++		pmu->req_gpc_khz = 607500;
++	}
++	mutex_unlock(&pmu->lock);
++	return 0;
++}
++
++
+ int
+ gp102_pmu_gpc_set(struct nvkm_pmu *base, u32 khz)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_mclk.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_mclk.c
+new file mode 100644
+index 0000000..ab01717
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_mclk.c
+@@ -0,0 +1,1162 @@
++// SPDX-License-Identifier: MIT
++#include "gp102.h"
++
++#include <linux/delay.h>
++#include <subdev/bios.h>
++#include <subdev/bios/rammap.h>
++#include <subdev/bios/timing.h>
++#include <subdev/clk.h>
++#include <subdev/fb.h>
++#include <subdev/gpio.h>
++
++static int
++gp102_pmu_overlay_ramcfg_timings(struct gp102_pmu *pmu, u32 *script, int nw, u16 mhz)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_bios *bios = device->bios;
++	struct nvbios_ramcfg ramcfg = {};
++	struct dcb_gpio_func gpio;
++	u8 ver, hdr, cnt, len, sver, shdr;
++	u32 data, fbvddq_reg = 0;
++	int pc, i, strap;
++
++	if (device->gpio && !nvkm_gpio_find(device->gpio, 0, 0x2e, 0xff, &gpio))
++		fbvddq_reg = 0x0000d610 + gpio.line * 4;
++
++	if (!bios)
++		return -EINVAL;
++	strap = nvbios_ramcfg_index(subdev);
++	if (strap < 0)
++		return -EINVAL;
++	data = nvbios_rammapEm(bios, mhz, &ver, &hdr, &cnt, &len, &ramcfg);
++	if (!data)
++		return -EINVAL;
++	if (!nvbios_rammapSp(bios, data, ver, hdr, cnt, len, strap, &sver, &shdr, &ramcfg))
++		return -EINVAL;
++	if (ramcfg.ramcfg_timing == 0xff)
++		return -EINVAL;
++	if (!nvbios_timingEp(bios, ramcfg.ramcfg_timing, &ver, &hdr, &cnt, &len, &ramcfg) ||
++	    ver != 0x20)
++		return -EINVAL;
++
++	nvkm_debug(subdev, "VBIOS RAMCFG[%u MHz] strap=%d idx=%u t0=%08x t1=%08x bank=%u\n",
++		   mhz, strap, ramcfg.ramcfg_timing, ramcfg.timing[0], ramcfg.timing[1],
++		   ramcfg.rammap_11_11_0c);
++
++	/*
++	 * Overlay VBIOS-derived FBPA/FBHUB/GPIO fields using the Pascal 0x9a0000
++	 * (Kepler 0x10f000) formulas proven against ramgk104.c:
++	 *  - 0x00d638:     DCB_GPIO_FBVDDQ (func 0x2e) memory voltage GPIO
++	 *  - 0x9a0290..a8: RAMCFG timing[0..6], 0x9a02cc: t[8], 0x9a02e8: t[9], 0x9a0248: t[10]
++	 *  - 0x9a024c:     [30:24] = max(t[10][30:24], timing_20_2c_1fc0)
++	 *  - 0x9a0610/614: [30:28] = timing_20_30_07, [8] = ramcfg_11_01_02 / _01
++	 *  - 0x100778:     [10:8]  = timing_20_30_07, [31] = ramcfg_11_01_01
++	 *  - 0x9a065c:     shadow bank select = 0x11 * rammap_11_11_0c
++	 *  - 0x9a0694/98/9c: ramcfg_11_04 byte-replicated (post-switch)
++	 *  - 0x9a0978:     GDDR5/5X training config (ramcfg_11_07_08 / _04)
++	 *  - 0x9a0910/914: GDDR5/5X training trigger (ramcfg_11_07_08 / _04, rammap_11_08_10)
++	 */
++	for (pc = 0; pc < nw; ) {
++		u32 hdr = script[pc];
++		u32 op = hdr & 0xff;
++		u32 dlen = (hdr >> 16) & 0xff;
++
++		if (!dlen || pc + dlen > nw)
++			return -EINVAL;
++		if (op == 0x21 && (dlen & 1)) {
++			for (i = pc + 1; i + 1 < pc + dlen; i += 2) {
++				u32 reg = script[i];
++				u32 old_reg = reg, old_val = script[i + 1];
++				bool matched = true;
++
++				if (reg == 0x0000d638) {
++					if (!fbvddq_reg) {
++						nvkm_warn(subdev,
++							  "missing VBIOS FBVDDQ GPIO (func 0x2e); refusing MCLK %u MHz script\n",
++							  mhz);
++						return -ENODEV;
++					}
++					script[i] = fbvddq_reg;
++				} else if (reg >= 0x009a0290 && reg <= 0x009a02a8 &&
++					   ((reg - 0x009a0290) & 3) == 0) {
++					int tidx = (reg - 0x009a0290) / 4;
++
++					if (ramcfg.timing[tidx])
++						script[i + 1] = ramcfg.timing[tidx];
++				} else if (reg == 0x009a02cc && ramcfg.timing[8]) {
++					script[i + 1] = ramcfg.timing[8];
++				} else if (reg == 0x009a02e8 && ramcfg.timing[9]) {
++					script[i + 1] = ramcfg.timing[9];
++				} else if (reg == 0x009a0248 && ramcfg.timing[10]) {
++					script[i + 1] = ramcfg.timing[10];
++				} else if (reg == 0x009a024c && ramcfg.timing[10]) {
++					u32 hi = max_t(u32, (ramcfg.timing[10] & 0x7f000000) >> 24,
++						       ramcfg.timing_20_2c_1fc0);
++
++					script[i + 1] = (script[i + 1] & ~0x7f000000) | (hi << 24);
++				} else if (reg == 0x009a0610 || reg == 0x009a0614) {
++					u32 bit8 = (reg == 0x009a0610) ? ramcfg.ramcfg_11_01_02 :
++									 ramcfg.ramcfg_11_01_01;
++
++					script[i + 1] = (script[i + 1] & ~0x70000100) |
++							((u32)ramcfg.timing_20_30_07 << 28) |
++							(bit8 << 8);
++				} else if (reg == 0x00100778) {
++					script[i + 1] = (script[i + 1] & ~0x00000700) |
++							((u32)ramcfg.timing_20_30_07 << 8);
++				} else if (reg == 0x009a065c) {
++					script[i + 1] = 0x00000011 * ramcfg.rammap_11_11_0c;
++				} else if (reg == 0x009a0694) {
++					script[i + 1] = (script[i + 1] & 0x00ff00ff) |
++							(0x01000100 * ramcfg.ramcfg_11_04);
++				} else if ((reg == 0x009a0698 || reg == 0x009a069c) && script[i + 1]) {
++					if (!ramcfg.ramcfg_11_07_08 && !ramcfg.ramcfg_11_07_04)
++						script[i + 1] = 0x01010101 * ramcfg.ramcfg_11_04;
++					else if (!ramcfg.ramcfg_11_07_08)
++						script[i + 1] = 0;
++				} else if (reg == 0x009a0978) {
++					u32 v = (script[i + 1] & ~0x00046144) | 0x0000000b;
++
++					if (ramcfg.ramcfg_11_07_08)
++						v |= 0x00040004;
++					else if (!ramcfg.ramcfg_11_07_04)
++						v |= 0x0000200c;
++					script[i + 1] = v;
++				} else if ((reg == 0x009a0910 || reg == 0x009a0914) &&
++					   (script[i + 1] & 0x80000000)) {
++					u32 v;
++
++					if (ramcfg.ramcfg_11_07_08) {
++						v = 0xa40e0000;
++					} else {
++						v = 0x88020000;
++						if (ramcfg.ramcfg_11_07_04)
++							v |= 0x10000000;
++						if (!ramcfg.rammap_11_08_10)
++							v |= 0x00080000;
++					}
++					script[i + 1] = v;
++				} else {
++					matched = false;
++				}
++
++				if (matched && (script[i] != old_reg || script[i + 1] != old_val))
++					nvkm_debug(subdev, "VBIOS SEQ[%u MHz] %08x:%08x -> %08x:%08x\n",
++						   mhz, old_reg, old_val, script[i], script[i + 1]);
++			}
++		}
++		pc += dlen;
++	}
++
++	return 0;
++}
++
++
++static void
++gp102_seq_emit_pairs(u32 *script, int *nw, const u32 (*pairs)[2], int n)
++{
++	int i;
++
++	for (i = 0; i < n; i++) {
++		script[(*nw)++] = pairs[i][0];
++		script[(*nw)++] = pairs[i][1];
++	}
++}
++
++static void
++gp102_seq_emit_poll(u32 *script, int *nw, u32 reg, u32 mask, u32 val,
++		    u32 timeout_ns)
++{
++	/* LOAD_ADDR (0x01), LOAD_ACC (0x00), SEQ_OP_POLL (0x15) */
++	script[(*nw)++] = 0x00020001;
++	script[(*nw)++] = reg;
++	script[(*nw)++] = 0x00020000;
++	script[(*nw)++] = val;
++	script[(*nw)++] = 0x00030015;
++	script[(*nw)++] = mask;
++	script[(*nw)++] = timeout_ns;
++}
++
++
++void
++gp102_pmu_find_sync_head(struct nvkm_device *device, struct gp102_disp_sync *sync)
++{
++	u32 best_hz = 0;
++	int h;
++
++	memset(sync, 0, sizeof(*sync));
++	sync->head = -1;
++	if (!device->disp)
++		return;
++
++	for (h = 0; h < 4; h++) {
++		u32 rg = nvkm_rd32(device, 0x0061630c + h * 0x800);
++		u32 vh, htotal, vtotal, vblanke, vblanks, hz;
++
++		if ((rg & 0x0000c008) != 0x00008000)
++			continue;
++
++		sync->active_heads++;
++		vh = nvkm_rd32(device, 0x00640414 + h * 0x300);
++		htotal = vh & 0xffff;
++		vtotal = (vh >> 16) & 0xffff;
++		vblanke = (nvkm_rd32(device, 0x0064041c + h * 0x300) >> 16) & 0xffff;
++		vblanks = (nvkm_rd32(device, 0x00640420 + h * 0x300) >> 16) & 0xffff;
++		hz = nvkm_rd32(device, 0x00640450 + h * 0x300);
++
++		if (hz < 10000000 || !htotal || !vtotal)
++			continue;
++		if (sync->head < 0 || hz > best_hz) {
++			u32 line_ns = (u32)div64_u64((u64)htotal * NSEC_PER_SEC, hz);
++			u32 vbl_lines = (vblanks > vblanke && vtotal > (vblanks - vblanke)) ?
++					(vtotal - (vblanks - vblanke)) : 0;
++
++			best_hz = hz;
++			sync->head = h;
++			sync->vtotal = vtotal;
++			sync->vblanks = vblanks;
++			sync->vblanke = vblanke;
++			sync->line_ns = line_ns;
++			sync->frame_ns = line_ns * vtotal;
++			sync->vblank_ns = line_ns * vbl_lines;
++		}
++	}
++}
++
++static void
++gp102_pmu_vblank_presleep(struct nvkm_device *device,
++			  const struct gp102_disp_sync *sync)
++{
++	u32 vline, rem_lines;
++	u64 rem_ns;
++
++	if (!sync || sync->head < 0 || !sync->line_ns || !sync->vtotal)
++		return;
++
++	vline = nvkm_rd32(device, 0x00616340 + sync->head * 0x800) & 0xffff;
++	if (vline <= sync->vblanks)
++		rem_lines = sync->vblanks - vline;
++	else
++		rem_lines = (sync->vtotal - vline) + sync->vblanks;
++
++	rem_ns = (u64)rem_lines * sync->line_ns;
++	if (rem_ns > 2000000ULL && rem_ns < 50000000ULL)
++		usleep_range((rem_ns - 1500000ULL) / 1000,
++			     (rem_ns - 900000ULL) / 1000);
++}
++
++static void
++gp102_seq_emit_vblank_sync(u32 *script, int *nw,
++			   const struct gp102_disp_sync *sync)
++{
++	u32 reg, timeout_ns;
++
++	if (!sync || sync->head < 0)
++		return;
++
++	reg = 0x0061630c + sync->head * 0x800;
++	timeout_ns = clamp_t(u32, sync->frame_ns + 2000000U, 5000000U, 50000000U);
++	/* 1) If already mid-vblank, wait for active scanout (VBLNK == 0). */
++	gp102_seq_emit_poll(script, nw, reg, 0x00200000, 0x00000000, timeout_ns);
++	/* 2) Catch exact leading edge of vblank (VBLNK: 0 -> 1 at vblanks). */
++	gp102_seq_emit_poll(script, nw, reg, 0x00200000, 0x00200000, timeout_ns);
++}
++
++static int
++gp102_pmu_seq_run(struct gp102_pmu *pmu, u32 target_khz,
++		  const struct gp102_disp_sync *sync)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_falcon *falcon = &pmu->base.falcon;
++	u32 *script = pmu->seq_script;
++	u32 pkt[64];
++	u32 ctl, s;
++	int nw = 0, i, ret;
++
++	mutex_lock(&pmu->lock);
++	if (!gp102_pmu_alive_locked(pmu)) {
++		mutex_unlock(&pmu->lock);
++		return -ENODEV;
++	}
++
++	if (target_khz == 5005000) {
++		static const u32 p0_fbvddq[][2] = {
++			{ 0x0000d638, 0x00006000 }, { 0x0000d604, 0x00000001 },
++		};
++		static const u32 p0_sr_enter[][2] = {
++			{ 0x009a0200, 0x028f9002 },
++			{ 0x009a0910, 0x080c0000 }, { 0x009a0914, 0x080c0000 },
++			{ 0x009a0210, 0x00000000 },
++		};
++		static const u32 p0_sr_enter2[][2] = {
++			{ 0x009a0200, 0x828f9002 }, { 0x009a0314, 0x00000001 },
++			{ 0x009a0200, 0x028f9002 },
++			{ 0x009a0090, 0x00000061 }, { 0x009a0090, 0xc000007f },
++		};
++		static const u32 p0_refmpll[][2] = {
++			{ 0x009a0698, 0x00000000 }, { 0x009a069c, 0x00000000 },
++			{ 0x009a0824, 0xf78c8fe7 }, { 0x009a0d40, 0x0001e020 },
++			{ 0x009a0800, 0x00000000 }, { 0x001373f0, 0x00000003 },
++			{ 0x009a0830, 0x00679090 },
++			{ 0x001373f4, 0x00011111 }, { 0x001373f4, 0x00011110 },
++			{ 0x001373f4, 0x00011100 },
++			{ 0x00132020, 0x20030000 }, { 0x00137320, 0x00000000 },
++			{ 0x00132030, 0x00000002 }, { 0x00132034, 0xfcb50000 },
++			{ 0x00132024, 0x00053301 }, { 0x0013202c, 0x00000100 },
++			{ 0x00132028, 0x10080010 }, { 0x00132020, 0x20030001 },
++		};
++		static const u32 p0_drampll[][2] = {
++			{ 0x0013202c, 0x00000300 }, { 0x00132028, 0x10040010 },
++			{ 0x001373f4, 0x00001100 },
++			{ 0x00132008, 0x10400000 }, { 0x00132014, 0x00000fff },
++			{ 0x00132004, 0x00011201 },
++			{ 0x00132000, 0x98010000 }, { 0x00132000, 0x98010001 },
++		};
++		static const u32 p0_fbpa_a[][2] = {
++			{ 0x001373f4, 0x00001110 }, { 0x001373ec, 0x00030000 },
++			{ 0x001373f0, 0x00000002 }, { 0x001373f4, 0x00001112 },
++			{ 0x001373f4, 0x00000012 },
++			{ 0x009a0808, 0x48080070 }, { 0x009a0200, 0x028f1002 },
++			{ 0x009a0824, 0xf78c8fe5 }, { 0x009a0808, 0x4aa80070 },
++			{ 0x009a0824, 0xf78c8f85 },
++			{ 0x009a1f38, 0x00010000 }, { 0x009a1f34, 0x00010000 },
++			{ 0x009a0d34, 0x00000000 },
++		};
++		static const u32 p0_fbpa_b[][2] = {
++			{ 0x009a082c, 0x00050000 }, { 0x009a0830, 0x0067a090 },
++			{ 0x009a0248, 0x19144444 }, { 0x009a0290, 0x13408a33 },
++			{ 0x009a0294, 0x30f54391 }, { 0x009a0298, 0x55140700 },
++			{ 0x009a029c, 0x2200294a }, { 0x009a02a0, 0x6d830032 },
++			{ 0x009a02a4, 0x747270a2 }, { 0x009a02a8, 0x51000608 },
++			{ 0x009a02cc, 0x0a053400 }, { 0x009a02e8, 0x00000007 },
++			{ 0x009a0200, 0x02871003 },
++			{ 0x009a0614, 0x60066e77 }, { 0x009a0610, 0x60066e77 },
++			{ 0x00100778, 0x82000666 }, { 0x009a024c, 0x190405ea },
++			{ 0x009a1f30, 0x002c1803 }, { 0x009a0590, 0x0b020f08 },
++			{ 0x009a08e0, 0x00000011 }, { 0x009a0390, 0x2a80052a },
++			{ 0x009a0508, 0x80000001 }, { 0x009a082c, 0x00058000 },
++			{ 0x009a0b04, 0x3333304d }, { 0x009a0b14, 0x3333ffff },
++			{ 0x009a0b08, 0x33333ad8 }, { 0x009a0b18, 0x3333ffff },
++			{ 0x009a08d0, 0x000f000f },
++			{ 0x009a0160, 0x00000013 },
++			{ 0x009a0280, 0x00000000 }, { 0x009a0288, 0x00000f1c },
++			{ 0x009a02b0, 0x2008a033 }, { 0x009a02b4, 0x1c020f10 },
++			{ 0x009a02b8, 0x1c060f15 }, { 0x009a02bc, 0x00271114 },
++			{ 0x009a02c0, 0x014a0a0a }, { 0x009a02c4, 0x45151313 },
++			{ 0x009a02c8, 0x480d0101 }, { 0x009a02d0, 0x08100302 },
++			{ 0x009a02d4, 0x005c0701 }, { 0x009a02d8, 0x5c180e22 },
++			{ 0x009a02dc, 0x00000f1c }, { 0x009a02e0, 0x0013111d },
++			{ 0x009a02e4, 0x0000001c }, { 0x009a02ec, 0x00000100 },
++			{ 0x009a02f0, 0x00065400 },
++			{ 0x009a0394, 0x00003041 },
++			{ 0x009a0684, 0x5f5f2324 }, { 0x009a0688, 0x5f5f2323 },
++			{ 0x009a0090, 0x4000007e },
++		};
++		static const u32 p0_sr_exit_mrs1[][2] = {
++			{ 0x009a0314, 0x00000001 }, { 0x009a0310, 0x00000001 },
++			{ 0x009a0210, 0x80000000 }, { 0x009a0390, 0x2a80052b },
++			{ 0x009a0338, 0x00300103 }, { 0x009a0300, 0x00000067 },
++			{ 0x009a0354, 0x00800622 },
++		};
++		static const u32 p0_mrs2_zq[][2] = {
++			{ 0x009a0340, 0x00500800 }, { 0x009a0348, 0x00700000 },
++			{ 0x009a0200, 0x82871003 },
++			{ 0x009a0318, 0x00000001 }, { 0x009a0200, 0x02871003 },
++		};
++
++		/* 405/810 -> 5005 MHz (P0 10 Gbps GDDR5X) SEQ script.
++		 * Ramp FBVDDQ (200 us) ahead of vblank wait + FB_STOP so VRAM stays
++		 * online serving scanout during the external VRM ramp, cutting P0
++		 * FB_STOP blackout from ~480 us to ~280 us.
++		 */
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_fbvddq)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_fbvddq, ARRAY_SIZE(p0_fbvddq));
++		script[nw++] = 0x00020013; script[nw++] = 200000;
++		gp102_seq_emit_vblank_sync(script, &nw, sync);
++		script[nw++] = 0x00030020; script[nw++] = 1; script[nw++] = 0;
++		script[nw++] = 0x00030021; script[nw++] = 0x009a0330; script[nw++] = 0x00100014;
++		script[nw++] = 0x00020013; script[nw++] = 2000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_sr_enter)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_sr_enter, ARRAY_SIZE(p0_sr_enter));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = 0x00030021; script[nw++] = 0x009a0310; script[nw++] = 0x00000001;
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_sr_enter2)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_sr_enter2, ARRAY_SIZE(p0_sr_enter2));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_refmpll)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_refmpll, ARRAY_SIZE(p0_refmpll));
++		script[nw++] = 0x00020013; script[nw++] = 64000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_drampll)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_drampll, ARRAY_SIZE(p0_drampll));
++		script[nw++] = 0x00020013; script[nw++] = 64000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_fbpa_a)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_fbpa_a, ARRAY_SIZE(p0_fbpa_a));
++		script[nw++] = 0x00020013; script[nw++] = 300;
++		script[nw++] = 0x00030021; script[nw++] = 0x009a065c; script[nw++] = 0x00000022;
++		script[nw++] = 0x00020013; script[nw++] = 300;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_fbpa_b)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_fbpa_b, ARRAY_SIZE(p0_fbpa_b));
++		script[nw++] = 0x00020013; script[nw++] = 2000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_sr_exit_mrs1)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_sr_exit_mrs1, ARRAY_SIZE(p0_sr_exit_mrs1));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = 0x00030021; script[nw++] = 0x009a0330; script[nw++] = 0x00100094;
++		script[nw++] = 0x00020013; script[nw++] = 2000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p0_mrs2_zq)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p0_mrs2_zq, ARRAY_SIZE(p0_mrs2_zq));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		/* Exact nvidia.ko GDDR5X training trigger: 0xa40e0000! */
++		script[nw++] = 0x00070021;
++		script[nw++] = 0x009a0978; script[nw++] = 0x887e1e0f;
++		script[nw++] = 0x009a0910; script[nw++] = 0xa40e0000;
++		script[nw++] = 0x009a0914; script[nw++] = 0xa40e0000;
++		gp102_seq_emit_poll(script, &nw, 0x009a0910, 0x80000000, 0, 2000000);
++		gp102_seq_emit_poll(script, &nw, 0x009a0914, 0x80000000, 0, 2000000);
++		script[nw++] = 0x00070021;
++		script[nw++] = 0x009a0800; script[nw++] = 0x00000004;
++		script[nw++] = 0x009a0910; script[nw++] = 0x250c0000;
++		script[nw++] = 0x009a0914; script[nw++] = 0x250c0000;
++		script[nw++] = 0x00030020; script[nw++] = 0; script[nw++] = 0;
++		script[nw++] = 0x00050021;
++		script[nw++] = 0x0062c000; script[nw++] = 0x0f0f0f00;
++		script[nw++] = 0x0017e298; script[nw++] = 0x15511554;
++		script[nw++] = 0x00020016; script[nw++] = 0;
++	} else if (target_khz == 810000) {
++		/* 5005 -> 810 MHz (P0 -> P5 downclock) SEQ script */
++		static const u32 p5_sr_enter[][2] = {
++			{ 0x009a0910, 0x240c0000 }, { 0x009a0914, 0x240c0000 },
++			{ 0x009a0210, 0x00000000 },
++		};
++		static const u32 p5_sr_enter2[][2] = {
++			{ 0x009a0200, 0x82871003 }, { 0x009a0314, 0x00000001 },
++			{ 0x009a0200, 0x02871003 },
++			{ 0x009a0090, 0x00000061 }, { 0x009a0090, 0xc000007f },
++		};
++		static const u32 p5_clk[][2] = {
++			{ 0x009a0698, 0x00000000 }, { 0x009a069c, 0x00000000 },
++			{ 0x009a0824, 0xf78f8f85 }, { 0x009a1f38, 0x00010000 },
++			{ 0x009a1f34, 0x00010000 }, { 0x009a0d34, 0x00000000 },
++			{ 0x009a0824, 0xf78f8fe7 }, { 0x009a0d40, 0x0001e000 },
++			{ 0x009a0824, 0x40878fe7 }, { 0x009a0808, 0x4aa00070 },
++			{ 0x009a0200, 0x02879003 }, { 0x009a0830, 0x01672090 },
++			{ 0x009a0830, 0x00672090 },
++			{ 0x001373f4, 0x00001112 }, { 0x001373f4, 0x00001110 },
++			{ 0x001373f4, 0x00001100 }, { 0x00132000, 0x98030000 },
++			{ 0x00132000, 0x98030002 }, { 0x00132020, 0x20030000 },
++			{ 0x00137320, 0x00000000 }, { 0x00132030, 0x10000006 },
++			{ 0x00132034, 0x06671000 }, { 0x00132024, 0x00023b01 },
++			{ 0x0013202c, 0x00000100 }, { 0x00132028, 0x10080010 },
++			{ 0x00132020, 0x20030001 },
++		};
++		static const u32 p5_mux[][2] = {
++			{ 0x0013202c, 0x00000300 }, { 0x00132028, 0x10040010 },
++			{ 0x001373f4, 0x00011100 }, { 0x001373f4, 0x00011110 },
++			{ 0x001373f0, 0x00000001 }, { 0x001373ec, 0x00010000 },
++			{ 0x001373f4, 0x00011111 }, { 0x001373f4, 0x00001111 },
++			{ 0x009a0830, 0x00272091 }, { 0x009a065c, 0x00000011 },
++			{ 0x009a0670, 0xb4081306 }, { 0x009a0698, 0x00000000 },
++			{ 0x009a069c, 0x00000000 }, { 0x009a0694, 0x060c060c },
++			{ 0x009a0824, 0x40848fe7 },
++		};
++		static const u32 p5_fbpa[][2] = {
++			{ 0x009a0670, 0x34081306 }, { 0x009a0590, 0x0b000f08 },
++			{ 0x009a082c, 0x00158000 }, { 0x009a0830, 0x00271091 },
++			{ 0x009a0248, 0x09144444 }, { 0x009a0290, 0x07162d12 },
++			{ 0x009a0294, 0x2411c289 }, { 0x009a0298, 0xaa070411 },
++			{ 0x009a029c, 0x2200194a }, { 0x009a02a0, 0xd3618032 },
++			{ 0x009a02a4, 0xa6b270a2 }, { 0x009a02a8, 0x0100860b },
++			{ 0x009a02cc, 0x0a023900 }, { 0x009a02e8, 0x00000006 },
++			{ 0x009a0200, 0x028f9002 }, { 0x009a0614, 0x30033e77 },
++			{ 0x009a0610, 0x30033e77 }, { 0x009a0808, 0x4aa00050 },
++			{ 0x00100778, 0x82000333 }, { 0x009a024c, 0x090405ea },
++			{ 0x009a1f30, 0x002c1603 }, { 0x009a08e0, 0x00000000 },
++			{ 0x009a0390, 0x0000092a }, { 0x009a0508, 0x8000000a },
++			{ 0x009a082c, 0x00150000 }, { 0x009a0b04, 0x55552e4b },
++			{ 0x009a0b14, 0x5555fefe }, { 0x009a0b08, 0x555539d8 },
++			{ 0x009a0b18, 0x5555fefe }, { 0x009a08d0, 0x00330033 },
++			{ 0x009a0090, 0x4000007e },
++		};
++		static const u32 p5_mrs1[][2] = {
++			{ 0x009a0314, 0x00000001 }, { 0x009a0310, 0x00000001 },
++			{ 0x009a0210, 0x80000000 }, { 0x009a0390, 0x0000092a },
++			{ 0x009a0338, 0x00300123 }, { 0x009a0300, 0x00000325 },
++			{ 0x009a0354, 0x00800400 },
++		};
++		static const u32 p5_mrs2[][2] = {
++			{ 0x009a0330, 0x00100030 }, { 0x009a0340, 0x005002c0 },
++			{ 0x009a0348, 0x007000c8 },
++			{ 0x0000d638, 0x00003000 }, { 0x0000d604, 0x00000001 },
++		};
++
++		gp102_seq_emit_vblank_sync(script, &nw, sync);
++		script[nw++] = 0x00030020; script[nw++] = 1; script[nw++] = 0;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p5_sr_enter)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p5_sr_enter, ARRAY_SIZE(p5_sr_enter));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = 0x00030021; script[nw++] = 0x009a0310; script[nw++] = 0x00000001;
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p5_sr_enter2)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p5_sr_enter2, ARRAY_SIZE(p5_sr_enter2));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p5_clk)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p5_clk, ARRAY_SIZE(p5_clk));
++		script[nw++] = 0x00020013; script[nw++] = 64000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p5_mux)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p5_mux, ARRAY_SIZE(p5_mux));
++		script[nw++] = 0x00020013; script[nw++] = 10000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p5_fbpa)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p5_fbpa, ARRAY_SIZE(p5_fbpa));
++		script[nw++] = 0x00020013; script[nw++] = 2000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p5_mrs1)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p5_mrs1, ARRAY_SIZE(p5_mrs1));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p5_mrs2)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p5_mrs2, ARRAY_SIZE(p5_mrs2));
++		script[nw++] = 0x00020013; script[nw++] = 20000;
++		script[nw++] = 0x00070021;
++		script[nw++] = 0x009a0200; script[nw++] = 0x828f9002;
++		script[nw++] = 0x009a0318; script[nw++] = 0x00000001;
++		script[nw++] = 0x009a0200; script[nw++] = 0x028f9002;
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = 0x00090021;
++		script[nw++] = 0x009a0978; script[nw++] = 0x887a1e0b;
++		script[nw++] = 0x009a0830; script[nw++] = 0x00271091;
++		script[nw++] = 0x009a0910; script[nw++] = 0x980a0000;
++		script[nw++] = 0x009a0914; script[nw++] = 0x980a0000;
++		gp102_seq_emit_poll(script, &nw, 0x009a0910, 0x80000000, 0, 2000000);
++		gp102_seq_emit_poll(script, &nw, 0x009a0914, 0x80000000, 0, 2000000);
++		script[nw++] = 0x00090021;
++		script[nw++] = 0x009a0830; script[nw++] = 0x01271091;
++		script[nw++] = 0x009a0830; script[nw++] = 0x00271091;
++		script[nw++] = 0x009a0910; script[nw++] = 0x19080000;
++		script[nw++] = 0x009a0914; script[nw++] = 0x19080000;
++		script[nw++] = 0x00030020; script[nw++] = 0; script[nw++] = 0;
++		script[nw++] = 0x00070021;
++		script[nw++] = 0x0062c000; script[nw++] = 0x0f0f0f00;
++		script[nw++] = 0x009a0200; script[nw++] = 0x028f9802;
++		script[nw++] = 0x0017e298; script[nw++] = 0x00000000;
++		script[nw++] = 0x00020016; script[nw++] = 0;
++	} else if (target_khz == 405000) {
++		/* 810 -> 405 MHz (P5 -> P8 downclock) SEQ script */
++		static const u32 p8_sr1[][2] = {
++			{ 0x009a0200, 0x028f9002 }, { 0x009a0910, 0x100c0000 },
++			{ 0x009a0914, 0x100c0000 }, { 0x009a0210, 0x00000000 },
++		};
++		static const u32 p8_sr2[][2] = {
++			{ 0x009a0200, 0x828f9002 }, { 0x009a0314, 0x00000001 },
++			{ 0x009a0200, 0x028f9002 },
++			{ 0x009a0090, 0x00000061 }, { 0x009a0090, 0xc000007f },
++		};
++		static const u32 p8_clk[][2] = {
++			{ 0x009a0698, 0x00000000 }, { 0x009a069c, 0x00000000 },
++			{ 0x009a0824, 0x40878fe7 }, { 0x009a1f38, 0x00010000 },
++			{ 0x009a1f34, 0x00010000 }, { 0x009a0d34, 0x00000000 },
++			{ 0x009a0824, 0xc08f8fe7 }, { 0x009a0824, 0x40878fe7 },
++			{ 0x001373f4, 0x00011111 }, { 0x001373f4, 0x00011110 },
++			{ 0x001373f4, 0x00011100 }, { 0x00132020, 0x20030000 },
++			{ 0x00137320, 0x00000000 }, { 0x00132024, 0x00043b01 },
++			{ 0x0013202c, 0x00000100 }, { 0x00132028, 0x10080010 },
++			{ 0x00132020, 0x20030001 },
++		};
++		static const u32 p8_mux[][2] = {
++			{ 0x0013202c, 0x00000300 }, { 0x00132028, 0x10040010 },
++			{ 0x001373f4, 0x00011110 }, { 0x001373ec, 0x00010000 },
++			{ 0x001373f4, 0x00011111 }, { 0x001373f4, 0x00001111 },
++			{ 0x009a065c, 0x00000000 }, { 0x009a0698, 0x06060606 },
++			{ 0x009a069c, 0x06060606 }, { 0x009a0694, 0x060c060c },
++			{ 0x009a0824, 0x40848fe7 },
++		};
++		static const u32 p8_fbpa[][2] = {
++			{ 0x009a0248, 0x05144444 }, { 0x009a0290, 0x040c170a },
++			{ 0x009a0294, 0x24110289 }, { 0x009a0298, 0xaa040311 },
++			{ 0x009a02cc, 0x0a013900 }, { 0x009a0808, 0x48000070 },
++			{ 0x009a024c, 0x050405ea }, { 0x009a08e0, 0x00000000 },
++			{ 0x009a0b14, 0x5555fefe }, { 0x009a0090, 0x4000007e },
++		};
++		static const u32 p8_mrs1[][2] = {
++			{ 0x009a0314, 0x00000001 }, { 0x009a0310, 0x00000001 },
++			{ 0x009a0210, 0x80000000 }, { 0x009a0338, 0x00300023 },
++			{ 0x009a0300, 0x00000025 },
++		};
++		static const u32 p8_mrs2[][2] = {
++			{ 0x009a0340, 0x00500180 }, { 0x009a0200, 0x828f9002 },
++			{ 0x009a0318, 0x00000001 }, { 0x009a0200, 0x028f9002 },
++		};
++
++		gp102_seq_emit_vblank_sync(script, &nw, sync);
++		script[nw++] = 0x00030020; script[nw++] = 1; script[nw++] = 0;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p8_sr1)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p8_sr1, ARRAY_SIZE(p8_sr1));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = 0x00030021; script[nw++] = 0x009a0310; script[nw++] = 0x00000001;
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p8_sr2)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p8_sr2, ARRAY_SIZE(p8_sr2));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p8_clk)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p8_clk, ARRAY_SIZE(p8_clk));
++		script[nw++] = 0x00020013; script[nw++] = 64000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p8_mux)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p8_mux, ARRAY_SIZE(p8_mux));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p8_fbpa)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p8_fbpa, ARRAY_SIZE(p8_fbpa));
++		script[nw++] = 0x00020013; script[nw++] = 2000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p8_mrs1)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p8_mrs1, ARRAY_SIZE(p8_mrs1));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = ((1 + 2 * ARRAY_SIZE(p8_mrs2)) << 16) | 0x21;
++		gp102_seq_emit_pairs(script, &nw, p8_mrs2, ARRAY_SIZE(p8_mrs2));
++		script[nw++] = 0x00020013; script[nw++] = 1000;
++		script[nw++] = 0x00090021;
++		script[nw++] = 0x009a0978; script[nw++] = 0x887a3e0f;
++		script[nw++] = 0x009a0830; script[nw++] = 0x00271091;
++		script[nw++] = 0x009a0910; script[nw++] = 0x880a0000;
++		script[nw++] = 0x009a0914; script[nw++] = 0x880a0000;
++		gp102_seq_emit_poll(script, &nw, 0x009a0910, 0x80000000, 0, 2000000);
++		gp102_seq_emit_poll(script, &nw, 0x009a0914, 0x80000000, 0, 2000000);
++		script[nw++] = 0x00050021;
++		script[nw++] = 0x009a0830; script[nw++] = 0x01271091;
++		script[nw++] = 0x009a0830; script[nw++] = 0x00271091;
++		script[nw++] = 0x00030020; script[nw++] = 0; script[nw++] = 0;
++		script[nw++] = 0x00050021;
++		script[nw++] = 0x0062c000; script[nw++] = 0x0f0f0f00;
++		script[nw++] = 0x009a0200; script[nw++] = 0x028f9802;
++		script[nw++] = 0x00020016; script[nw++] = 0;
++	} else {
++		mutex_unlock(&pmu->lock);
++		return -EINVAL;
++	}
++
++	if (WARN_ON(nw > ARRAY_SIZE(pmu->seq_script))) {
++		mutex_unlock(&pmu->lock);
++		return -EINVAL;
++	}
++
++	ret = gp102_pmu_overlay_ramcfg_timings(pmu, script, nw, target_khz / 1000);
++	if (ret) {
++		nvkm_error(subdev, "VBIOS RAMCFG overlay failed for %u kHz: %d\n",
++			   target_khz, ret);
++		mutex_unlock(&pmu->lock);
++		return ret;
++	}
++
++	/* Initialize GP104 GDDR5X FBPA shadow banks ONCE at 405 MHz (never touch
++	 * 0x9a065c from host while running on a trained 810 MHz PHY!), only after
++	 * the VBIOS RAMCFG and FBVDDQ GPIO overlay succeeded.
++	 */
++	if (target_khz == 5005000 && !pmu->fbpa_banks_inited &&
++	    (nvkm_rd32(device, 0x009a065c) & 0x3) == 0) {
++		u32 a;
++
++		nvkm_wr32(device, 0x009a0000, 0x00000043);
++		nvkm_wr32(device, 0x009a0280, 0x00000000);
++		for (a = 0x00984d98; a <= 0x00984dac; a += 4)
++			nvkm_wr32(device, a, 0x22222222);
++		for (a = 0x00984d70; a <= 0x00984d94; a += 4)
++			nvkm_wr32(device, a, 0x00000000);
++		nvkm_wr32(device, 0x009a08e0, 0x00000010);
++		for (a = 0x00984d98; a <= 0x00984dac; a += 4)
++			nvkm_wr32(device, a, 0x44444444);
++		for (a = 0x00984d70; a <= 0x00984d94; a += 4)
++			nvkm_wr32(device, a, 0x00000000);
++		nvkm_wr32(device, 0x009a08e0, 0x00000000);
++		nvkm_wr32(device, 0x009a065c, 0x00000010);
++		nvkm_wr32(device, 0x0098467c, 0xfff10000);
++		nvkm_wr32(device, 0x00984708, 0x00030002);
++		nvkm_wr32(device, 0x009a070c, 0x00004848);
++		for (i = 0; i < 6; i++) {
++			if (!(gp102_active_fbpa_mask(device) & BIT(i)))
++				continue;
++			nvkm_wr32(device, 0x009006a0 + i * 0x4000, 0x12121212);
++			nvkm_wr32(device, 0x009006a4 + i * 0x4000, 0x12121212);
++		}
++		nvkm_wr32(device, 0x009846a8, 0x0f0f0f0f);
++		nvkm_wr32(device, 0x009846ac, 0x0f0f0f0f);
++		nvkm_wr32(device, 0x009a065c, 0x00000020);
++		nvkm_wr32(device, 0x0098467c, 0xffff0000);
++		nvkm_wr32(device, 0x00984708, 0x00030550);
++		nvkm_wr32(device, 0x009a070c, 0x00005353);
++		for (i = 0; i < 6; i++) {
++			if (!(gp102_active_fbpa_mask(device) & BIT(i)))
++				continue;
++			nvkm_wr32(device, 0x009006a0 + i * 0x4000, 0x03030303);
++			nvkm_wr32(device, 0x009006a4 + i * 0x4000, 0x03030303);
++		}
++		nvkm_wr32(device, 0x009846a8, 0x03030303);
++		nvkm_wr32(device, 0x009846ac, 0x03030303);
++		nvkm_wr32(device, 0x009a065c, 0x00000000);
++		nvkm_wr32(device, 0x009a0584, 0x04004000);
++		pmu->fbpa_banks_inited = true;
++	}
++	nvkm_kmap(pmu->super_surface);
++	for (i = 0; i < nw; i++)
++		nvkm_wo32(pmu->super_surface, GP102_PMU_R580_SS_OFFSET_SEQ_LOAD + i * 4, script[i]);
++	nvkm_done(pmu->super_surface);
++	nvkm_wr32(device, 0x70000, 1);
++	nvkm_rd32(device, 0x70000);
++
++	s = gp102_pmu_cur_seq(pmu);
++	memset(pkt, 0, sizeof(pkt));
++	pkt[0] = s;
++	pkt[1] = 0x50;
++	pkt[2] = 0x00010c02 | (((s + 1) & 0xff) << 24);
++	pkt[3] = 0;
++	pkt[4] = 0x14;
++	pkt[5] = 0x00000200; /* unit 0x02 (SEQ), func 0x00 (SEQ_LOAD/RUN) */
++	pkt[11] = nw * 4;    /* rpc+0x18: scriptSizeBytes */
++	pkt[12] = 0;         /* rpc+0x1c: vregSizeBytes */
++	ret = gp102_pmu_post(pmu, s, pkt, 20, "SEQ_RUN", &ctl);
++	if (!ret) {
++		u32 o = 0x8200 + s * 0x800, st2, tm2;
++
++		nvkm_kmap(pmu->super_surface);
++		st2 = nvkm_ro32(pmu->super_surface, o + 0x18);
++		tm2 = nvkm_ro32(pmu->super_surface, o + 0x20);
++		nvkm_done(pmu->super_surface);
++		nvkm_debug(subdev, "PMU SEQ %ukHz ctl=%08x stat=%08x time=%u lock=%08x dram=%08x ref=%08x fbpa0=%08x\n",
++			   target_khz, nvkm_falcon_rd32(falcon, 0x100), st2, tm2,
++			   nvkm_rd32(device, 0x137390), nvkm_rd32(device, 0x132000),
++			   nvkm_rd32(device, 0x132024), nvkm_rd32(device, 0x9a0290));
++		if (nvkm_falcon_rd32(falcon, 0x100) & 0x10)
++			ret = -EIO;
++	}
++	mutex_unlock(&pmu->lock);
++	return ret;
++}
++
++
++static int
++gp102_pmu_check_fbpa_train(struct nvkm_pmu *pmu)
++{
++	struct nvkm_device *device = pmu->subdev.device;
++	u32 mask = gp102_active_fbpa_mask(device);
++	int i;
++
++	for (i = 0; i < 6; i++) {
++		u32 st;
++
++		if (!(mask & BIT(i)))
++			continue;
++		st = nvkm_rd32(device, 0x00900974 + i * 0x4000);
++		if (st & 0xf) {
++			nvkm_error(&pmu->subdev, "FBPA%d training failed: 0x%08x\n", i, st);
++			return -EIO;
++		}
++	}
++	return 0;
++}
++
++
++u32
++gp102_pmu_mclk_cur(struct nvkm_device *device)
++{
++	u32 mux = nvkm_rd32(device, 0x001373f4) & 0xf;
++	u32 ref = nvkm_rd32(device, 0x00132024);
++
++	if (mux == 2)
++		return 5005000;
++	if (mux == 1)
++		return (ref == 0x00023b01) ? 810000 : 405000;
++	/* Unexpected mux value: treat conservatively as 5005 MHz so callers
++	 * never lower NVVDD below a safe floor.
++	 */
++	return 5005000;
++}
++
++
++static void
++gp102_pmu_rg_underflow_clear(struct nvkm_device *device, u32 *awake_mask)
++{
++	u32 mask = 0;
++	int h;
++
++	if (device->disp) {
++		for (h = 0; h < 4; h++) {
++			u32 rg = nvkm_rd32(device, 0x0061630c + h * 0x800);
++
++			if ((rg & 0x0000c008) != 0x00008000)
++				continue;
++			mask |= BIT(h);
++			/* Clear sticky UNDERFLOWED bit 4 without touching ENABLE bit 0. */
++			nvkm_mask(device, 0x00616308 + h * 0x800, 0x10, 0x10);
++		}
++	}
++	*awake_mask = mask;
++}
++
++static void
++gp102_pmu_rg_underflow_check(struct gp102_pmu *pmu, u32 awake_mask, u32 hop_khz)
++{
++	struct nvkm_device *device = pmu->base.subdev.device;
++	int h;
++
++	for (h = 0; h < 4; h++) {
++		u32 uflw;
++
++		if (!(awake_mask & BIT(h)))
++			continue;
++		uflw = nvkm_rd32(device, 0x00616308 + h * 0x800);
++		if (uflw & 0x10) {
++			u32 vline = nvkm_rd32(device, 0x00616340 + h * 0x800) & 0xffff;
++
++			nvkm_mask(device, 0x00616308 + h * 0x800, 0x10, 0x10);
++			atomic64_inc(&pmu->rg_underflows);
++			nvkm_debug(&pmu->base.subdev,
++				   "PMU MCLK %u kHz: RG underflow on head %d (post vline=%u)\n",
++				   hop_khz, h, vline);
++		}
++	}
++}
++
++static int
++gp102_pmu_mclk_hop(struct gp102_pmu *pmu, u32 hop_khz)
++{
++	struct nvkm_pmu *base = &pmu->base;
++	struct nvkm_device *device = base->subdev.device;
++	struct gp102_disp_sync sync;
++	u32 actual, awake_mask = 0;
++	int ret;
++
++	gp102_pmu_find_sync_head(device, &sync);
++	gp102_pmu_vblank_presleep(device, &sync);
++	gp102_pmu_rg_underflow_clear(device, &awake_mask);
++	ret = gp102_pmu_seq_run(pmu, hop_khz, &sync);
++	gp102_pmu_rg_underflow_check(pmu, awake_mask, hop_khz);
++	if (ret)
++		return ret;
++	ret = gp102_pmu_check_fbpa_train(base);
++	if (ret)
++		return ret;
++	actual = gp102_pmu_mclk_cur(device);
++	if (actual != hop_khz) {
++		nvkm_error(&base->subdev,
++			   "MCLK mismatch after SEQ: expected %u kHz, got %u kHz\n",
++			   hop_khz, actual);
++		return -EIO;
++	}
++	return 0;
++}
++
++static u32
++gp102_pmu_mclk_match_rung(u32 khz)
++{
++	if (khz >= 400000 && khz <= 410000)
++		return 405000;
++	if (khz >= 800000 && khz <= 820000)
++		return 810000;
++	if (khz >= 4950000 && khz <= 5050000)
++		return 5005000;
++	return 0;
++}
++
++static bool
++gp102_pmu_ramcfg_has_mhz(struct nvkm_subdev *subdev, int strap, u16 mhz)
++{
++	struct nvkm_bios *bios = subdev->device->bios;
++	struct nvbios_ramcfg ramcfg = {};
++	u8 ver, hdr, cnt, len, sver, shdr;
++	u32 data;
++
++	data = nvbios_rammapEm(bios, mhz, &ver, &hdr, &cnt, &len, &ramcfg);
++	if (!data)
++		return false;
++	if (!nvbios_rammapSp(bios, data, ver, hdr, cnt, len, strap,
++			     &sver, &shdr, &ramcfg))
++		return false;
++	if (ramcfg.ramcfg_timing == 0xff)
++		return false;
++	if (!nvbios_timingEp(bios, ramcfg.ramcfg_timing, &ver, &hdr, &cnt, &len,
++			     &ramcfg) || ver != 0x20)
++		return false;
++	return true;
++}
++
++/* Gate the GP104 GDDR5X SEQ replay to the supported 10 Gbps Micron profile
++ * (GP104, 27 MHz crystal, 4 active FBPAs, GDDR5X, 5005 MHz P0 ceiling,
++ * FBVDDQ GPIO, and complete VBIOS RAMMAP/TIMING v0x20 entries for
++ * 405/810/5005 MHz).
++ */
++static bool
++gp102_pmu_gddr5x_profile_valid(struct gp102_pmu *pmu)
++{
++	static const u16 recipe_mhz[] = { 405, 810, 5005 };
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	struct nvkm_pstate *pstate;
++	struct dcb_gpio_func gpio;
++	u32 fbpa_mask, max_mclk = 0;
++	int strap, i;
++
++	if (pmu->mclk_profile_state)
++		return pmu->mclk_profile_state > 0;
++
++	if (device->chipset != 0x134 || device->crystal != 27000) {
++		nvkm_warn(subdev,
++			  "unsupported MCLK profile (chip=0x%x crystal=%u kHz); refusing GDDR5X SEQ replay\n",
++			  device->chipset, device->crystal);
++		goto reject;
++	}
++
++	if (!device->fb || !device->fb->ram ||
++	    device->fb->ram->type != NVKM_RAM_TYPE_GDDR5X) {
++		nvkm_warn(subdev,
++			  "unsupported RAM type for GP104 GDDR5X SEQ replay\n");
++		goto reject;
++	}
++
++	fbpa_mask = gp102_active_fbpa_mask(device);
++	if (fbpa_mask != 0x0f) {
++		nvkm_warn(subdev,
++			  "unsupported FBPA mask 0x%x (expected 0x0f for 10 Gbps GP104 GDDR5X); refusing MCLK replay\n",
++			  fbpa_mask);
++		goto reject;
++	}
++
++	if (!device->bios || !device->clk)
++		goto reject;
++
++	if (!device->gpio || nvkm_gpio_find(device->gpio, 0, 0x2e, 0xff, &gpio)) {
++		nvkm_warn(subdev,
++			  "missing VBIOS FBVDDQ GPIO (func 0x2e); refusing MCLK replay\n");
++		goto reject;
++	}
++
++	list_for_each_entry(pstate, &device->clk->states, head) {
++		u32 m = pstate->base.domain[nv_clk_src_mem];
++
++		if (m > max_mclk)
++			max_mclk = m;
++	}
++	if (max_mclk < 4950000 || max_mclk > 5050000) {
++		nvkm_warn(subdev,
++			  "unsupported GDDR5X P0 MCLK %u kHz (supported only for 5005 MHz / 10 Gbps); refusing MCLK replay\n",
++			  max_mclk);
++		goto reject;
++	}
++
++	strap = nvbios_ramcfg_index(subdev);
++	if (strap < 0) {
++		nvkm_warn(subdev, "invalid VBIOS RAMCFG strap; refusing MCLK replay\n");
++		goto reject;
++	}
++	for (i = 0; i < ARRAY_SIZE(recipe_mhz); i++) {
++		if (!gp102_pmu_ramcfg_has_mhz(subdev, strap, recipe_mhz[i])) {
++			nvkm_warn(subdev,
++				  "missing VBIOS RAMMAP/TIMING v0x20 for strap=%d at %u MHz; refusing MCLK replay\n",
++				  strap, recipe_mhz[i]);
++			goto reject;
++		}
++	}
++
++	pmu->mclk_profile_state = 1;
++	nvkm_info(subdev,
++		  "GP104 10 Gbps GDDR5X MCLK profile matched (strap=%d fbpa_mask=0x%x max_mclk=%u kHz)\n",
++		  strap, fbpa_mask, max_mclk);
++	return true;
++
++reject:
++	pmu->mclk_profile_state = -1;
++	return false;
++}
++
++bool
++gp102_pmu_mclk_supported(struct nvkm_pmu *base, u32 khz)
++{
++	if (!gp102_pmu_is_alive(base))
++		return false;
++	if (!gp102_pmu_gddr5x_profile_valid(gp102_pmu(base)))
++		return false;
++	return gp102_pmu_mclk_match_rung(khz) != 0;
++}
++
++int
++gp102_pmu_mclk_set(struct nvkm_pmu *base, u32 khz)
++{
++	struct gp102_pmu *pmu;
++	struct nvkm_device *device;
++	u32 cur, target, req_uv, cur_uv = 0;
++	int ret;
++
++	if (!gp102_pmu_is_alive(base))
++		return -ENODEV;
++
++	pmu = gp102_pmu(base);
++	device = base->subdev.device;
++	if (!gp102_pmu_gddr5x_profile_valid(pmu))
++		return -EOPNOTSUPP;
++
++	target = gp102_pmu_mclk_match_rung(khz);
++	if (!target) {
++		nvkm_warn(&base->subdev,
++			  "unsupported MCLK target %u kHz for 10 Gbps GDDR5X profile\n",
++			  khz);
++		return -EOPNOTSUPP;
++	}
++
++	/* Hold gpc_lock across the entire MCLK transition (NVVDD floor,
++	 * GPC <= 607.5 MHz clamp, MCLK hop(s), and final MCLK readback) so
++	 * neither DVFS nor tdp_work can release the GPC clamp or lower NVVDD
++	 * while memory retraining is in flight.
++	 */
++	mutex_lock(&pmu->gpc_lock);
++	cur = gp102_pmu_mclk_cur(device);
++
++	if (cur == target) {
++		ret = 0;
++		goto out_unlock;
++	}
++	if (target > 405000 && !pmu->fan_inited) {
++		nvkm_error(&base->subdev, "refusing MCLK boost without PMU fan control\n");
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	/* Raise NVVDD before stepping MCLK up; lowering happens in clk->prog */
++	req_uv = gp102_pmu_mclk_target_uv(base, target);
++	if (gp102_pmu_volt_get(base, &cur_uv) || cur_uv < req_uv) {
++		ret = gp102_pmu_volt_set(base, req_uv);
++		if (ret)
++			goto out_unlock;
++	}
++
++	/* Keep GPC clamped to <= 607.5 MHz across MCLK retraining and prevent
++	 * tdp_work from restoring an older boost req_gpc_khz after unlock.
++	 */
++	ret = gp102_pmu_gpc_clamp_for_mclk_locked(pmu);
++	if (ret)
++		goto out_unlock;
++
++	if (cur == 405000 && target == 810000) {
++		/* Hop via trained P0 -> P5 (2.4 ms total) so 810 MHz PHY is fully trained */
++		u32 hop_uv = max_t(u32, 950000, gp102_pmu_mclk_target_uv(base, 5005000));
++		u32 saved_uv = hop_uv;
++		bool raised = false;
++
++		if (gp102_pmu_volt_get(base, &saved_uv))
++			saved_uv = hop_uv;
++		if (saved_uv < hop_uv) {
++			ret = gp102_pmu_volt_set(base, hop_uv);
++			if (ret)
++				goto out_unlock;
++			raised = true;
++		}
++		ret = gp102_pmu_mclk_hop(pmu, 5005000);
++		if (ret)
++			goto out_restore_volt;
++		{
++			struct gp102_disp_sync sync;
++
++			gp102_pmu_find_sync_head(device, &sync);
++			if (sync.head >= 0)
++				usleep_range(2000, 3000);
++			else
++				usleep_range(10000, 12000);
++		}
++		ret = gp102_pmu_mclk_hop(pmu, 810000);
++out_restore_volt:
++		if (raised) {
++			u32 actual = gp102_pmu_mclk_cur(device);
++			u32 min_uv = gp102_pmu_mclk_target_uv(base, actual);
++			u32 restore_uv = max(saved_uv, min_uv);
++
++			if (actual >= 4000000) {
++				nvkm_warn(&base->subdev,
++					  "MCLK 405->810 hop failed at %u kHz; keeping NVVDD >= %u uV\n",
++					  actual, restore_uv);
++				if (restore_uv > hop_uv)
++					gp102_pmu_volt_set(base, restore_uv);
++			} else {
++				gp102_pmu_volt_set(base, restore_uv);
++			}
++		}
++		if (ret)
++			goto out_unlock;
++	} else if ((cur == 405000 || cur == 810000) && target == 5005000) {
++		ret = gp102_pmu_mclk_hop(pmu, 5005000);
++		if (ret)
++			goto out_unlock;
++	} else if (cur == 5005000 && target == 810000) {
++		ret = gp102_pmu_mclk_hop(pmu, 810000);
++		if (ret)
++			goto out_unlock;
++	} else if (cur == 5005000 && target == 405000) {
++		ret = gp102_pmu_mclk_hop(pmu, 810000);
++		if (ret)
++			goto out_unlock;
++		{
++			struct gp102_disp_sync sync;
++
++			gp102_pmu_find_sync_head(device, &sync);
++			if (sync.head >= 0)
++				usleep_range(2000, 3000);
++			else
++				usleep_range(10000, 12000);
++		}
++		ret = gp102_pmu_mclk_hop(pmu, 405000);
++		if (ret)
++			goto out_unlock;
++	} else if (cur == 810000 && target == 405000) {
++		ret = gp102_pmu_mclk_hop(pmu, 405000);
++		if (ret)
++			goto out_unlock;
++	}
++
++	ret = gp102_pmu_is_alive(base) ? 0 : -EIO;
++out_unlock:
++	mutex_unlock(&pmu->gpc_lock);
++	return ret;
++}
++
++/* Pascal AVFS NAFLL domains: up to 6 GPCs (filtered by active fuse mask) + SYS + XBAR */
++
++bool
++gp102_pmu_mclk_fini(struct gp102_pmu *pmu)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	bool safe = true;
++	u32 cur_mclk, ref;
++	int mret;
++
++	if (!pmu->fbpa_banks_inited)
++		return true;
++
++	cur_mclk = gp102_pmu_mclk_cur(device);
++	ref = nvkm_rd32(device, 0x132024);
++	if (cur_mclk == 5005000 || ref == 0x00053301) {
++		mret = gp102_pmu_seq_run(pmu, 810000, NULL);
++		msleep(20);
++		cur_mclk = gp102_pmu_mclk_cur(device);
++		ref = nvkm_rd32(device, 0x132024);
++		if (mret || cur_mclk != 810000) {
++			nvkm_error(subdev,
++				   "PMU fini: MCLK 5005->810 hop failed (ret=%d cur=%u kHz ref=%08x); retaining NVVDD\n",
++				   mret, cur_mclk, ref);
++			safe = false;
++		}
++	}
++	if (safe && pmu->boot_ref == 0x00043b01 &&
++	    (cur_mclk != 405000 || ref != pmu->boot_ref)) {
++		mret = gp102_pmu_seq_run(pmu, 405000, NULL);
++		msleep(20);
++		cur_mclk = gp102_pmu_mclk_cur(device);
++		ref = nvkm_rd32(device, 0x132024);
++		if (mret || cur_mclk != 405000 || ref != pmu->boot_ref) {
++			nvkm_error(subdev,
++				   "PMU fini: MCLK ->405 hop failed (ret=%d cur=%u kHz ref=%08x); retaining NVVDD\n",
++				   mret, cur_mclk, ref);
++			safe = false;
++		}
++	}
++	if (safe && ref != pmu->boot_ref) {
++		nvkm_error(subdev,
++			   "PMU fini: MCLK ref %08x != boot %08x (cur=%u kHz); retaining NVVDD\n",
++			   ref, pmu->boot_ref, cur_mclk);
++		safe = false;
++	}
++	return safe;
++}
+-- 
+2.47.3
+

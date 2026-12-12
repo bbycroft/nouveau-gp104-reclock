@@ -1,0 +1,377 @@
+From 182c1161036d6efbb79677615f1734c62914abfe Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 12 Dec 2026 11:36:00 +1300
+Subject: [PATCH 31/41] drm/nouveau: expose GP104 fan status and experimental
+ THERM policy timer
+
+Add on-demand debugfs fan_status queries for PMU FAN_COOLER (0x16) and FAN_POLICY (0x17) groups, independent of hwmon and the normal activity sampler, and skip redundant AUTO cooler SETs until manual override may have changed the base record.
+
+Also wire the R580 THERM function 2 policy timer lifecycle paired with PMGR init/teardown, gated off by default behind NvThermPolicyTimer=1 because DTC_VF exits the PMU Falcon when PERF limit group 0x21e8 is unpopulated.
+---
+ include/nvkm/subdev/pmu.h     |  17 +++++
+ nouveau_debugfs.c             |  40 ++++++++++++
+ nvkm/subdev/pmu/gp102.c       |  16 +++++
+ nvkm/subdev/pmu/gp102.h       |  11 +++-
+ nvkm/subdev/pmu/gp102_power.c |   9 ++-
+ nvkm/subdev/pmu/gp102_therm.c | 120 +++++++++++++++++++++++++++++++++-
+ 6 files changed, 209 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+index 726b961..c74592b 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -133,5 +133,22 @@ void nvkm_memx_train(struct nvkm_memx *);
+ int  nvkm_memx_train_result(struct nvkm_pmu *, u32 *, int);
+ void nvkm_memx_block(struct nvkm_memx *);
+ void nvkm_memx_unblock(struct nvkm_memx *);
++#define GP102_MAX_FAN_COOLERS		8
++#define GP102_MAX_FAN_POLICIES		8
++
++struct gp102_pmu_fan_status {
++	bool therm_timer_enabled;
++	struct {
++		u8 type;
++		u32 rpm, applied_q16, requested_q16;
++		u32 feedback_rpm, target_rpm;
++	} cooler[GP102_MAX_FAN_COOLERS];
++	struct {
++		bool valid, stop_active;
++		s32 request_rpm, input_q8;
++	} policy[GP102_MAX_FAN_POLICIES];
++};
++
++int gp102_pmu_fan_status_get(struct nvkm_pmu *, struct gp102_pmu_fan_status *);
+ int gp102_pmu_fan_set_manual(struct nvkm_pmu *pmu, bool manual, u32 pct);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/nouveau_debugfs.c b/drivers/gpu/drm/nouveau/nouveau_debugfs.c
+index c62e2bf..9bed616 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_debugfs.c
++++ b/drivers/gpu/drm/nouveau/nouveau_debugfs.c
+@@ -252,6 +252,45 @@ static const struct file_operations nouveau_pstate_fops = {
+ 	.release = single_release,
+ };
+ 
++static int
++nouveau_debugfs_fan_status(struct seq_file *m, void *data)
++{
++	struct drm_info_node *node = m->private;
++	struct nouveau_drm *drm = nouveau_drm(node->minor->dev);
++	struct gp102_pmu_fan_status st;
++	int i, ret;
++
++	ret = pm_runtime_get_sync(drm->dev->dev);
++	if (ret >= 0 || ret == -EACCES) {
++		ret = gp102_pmu_fan_status_get(nvxx_device(drm)->pmu, &st);
++		pm_runtime_mark_last_busy(drm->dev->dev);
++	}
++	pm_runtime_put_autosuspend(drm->dev->dev);
++	if (ret)
++		return ret;
++
++	seq_printf(m, "therm_policy_timer: %u\n", st.therm_timer_enabled);
++	for (i = 0; i < ARRAY_SIZE(st.cooler); i++) {
++		if (!st.cooler[i].type)
++			continue;
++		seq_printf(m, "cooler%d_rpm: %u\n", i, st.cooler[i].rpm);
++		seq_printf(m, "cooler%d_applied_q16: %u\n", i, st.cooler[i].applied_q16);
++		seq_printf(m, "cooler%d_requested_q16: %u\n", i, st.cooler[i].requested_q16);
++		if (st.cooler[i].type == 2) {
++			seq_printf(m, "cooler%d_feedback_rpm: %u\n", i, st.cooler[i].feedback_rpm);
++			seq_printf(m, "cooler%d_target_rpm: %u\n", i, st.cooler[i].target_rpm);
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(st.policy); i++) {
++		if (!st.policy[i].valid)
++			continue;
++		seq_printf(m, "policy%d_request_rpm: %d\n", i, st.policy[i].request_rpm);
++		seq_printf(m, "policy%d_input_q8: %d\n", i, st.policy[i].input_q8);
++		seq_printf(m, "policy%d_stop_active: %u\n", i, st.policy[i].stop_active);
++	}
++	return 0;
++}
++
+ static int
+ nouveau_debugfs_activity(struct seq_file *m, void *data)
+ {
+@@ -375,6 +414,7 @@ nouveau_debugfs_clk_status(struct seq_file *m, void *data)
+ static struct drm_info_list nouveau_debugfs_list[] = {
+ 	{ "vbios.rom",  nouveau_debugfs_vbios_image, 0, NULL },
+ 	{ "strap_peek", nouveau_debugfs_strap_peek, 0, NULL },
++	{ "fan_status", nouveau_debugfs_fan_status, 0, NULL },
+ 	{ "activity",   nouveau_debugfs_activity, 0, NULL },
+ 	{ "clk_status", nouveau_debugfs_clk_status, 0, NULL },
+ 	DRM_DEBUGFS_GPUVA_INFO(nouveau_debugfs_gpuva, NULL),
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+index 9ab04a2..89c67a8 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.c
+@@ -661,6 +661,16 @@ gp102_pmu_post(struct gp102_pmu *pmu, u32 s, const u32 *pkt, int nw,
+ 			  pc[4], pc[5], pc[6], pc[7]);
+ 		ret = -EIO;
+ 	}
++	/* Completion alone doesn't imply success. Check flcnStatus for
++	 * FAN, THERM and the PERF/PMGR loads the thermal timer depends on.
++	 */
++	if (!ret && (rstat & 0xff00) &&
++	    ((pkt[2] & 0xff) == 0x12 || (pkt[2] & 0xff) == 0x14 ||
++	     pkt[5] == 0x00021300 || pkt[5] == 0x00021800)) {
++		nvkm_warn(subdev, "PMU RPC %s firmware status %02x\n",
++			  tag, (rstat >> 8) & 0xff);
++		ret = -EREMOTEIO;
++	}
+ 	if (ctl_out)
+ 		*ctl_out = ctl;
+ 	return ret;
+@@ -1369,6 +1379,8 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 
+ 		/* 3b. Unload PMU PMGR, PERF, FAN & THERM policies cleanly before DETACH. */
+ 		mutex_lock(&pmu->lock);
++		if (pmu->therm_timer_attempted)
++			gp102_pmu_therm_timer_locked(pmu, false);
+ 		if (pmu->pmgr_inited) {
+ 			u32 pseq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf, pctl;
+ 
+@@ -1434,6 +1446,10 @@ gp102_pmu_fini(struct nvkm_pmu *base)
+ 	gm200_flcn_disable(falcon);
+ 	pmu->volt_inited = false;
+ 	pmu->clk_inited = false;
++	pmu->pmgr_inited = false;
++	pmu->fan_inited = false;
++	pmu->therm_timer_attempted = false;
++	pmu->therm_timer_enabled = false;
+ 	pmu->vf_valid = false;
+ 	pmu->vf_gpc_cnt = 0;
+ 	pmu->vf_mclk_cnt = 0;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+index 7a8ffe5..7b339fb 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102.h
+@@ -105,6 +105,8 @@
+ 
+ #define GP102_PMU_R580_SS_OFFSET_FAN_COOLER		0x010650
+ #define GP102_PMU_R580_SS_OFFSET_FAN_POLICY		0x011060
++#define GP102_PMU_R580_SS_OFFSET_FAN_COOLER_STATUS	0x012280
++#define GP102_PMU_R580_SS_OFFSET_FAN_POLICY_STATUS	0x012890
+ #define GP102_PMU_R580_SS_OFFSET_PWR_DEVICE		0x0132b0
+ #define GP102_PMU_R580_SS_OFFSET_PWR_EQUATION		0x01b0d0
+ #define GP102_PMU_R580_SS_OFFSET_I2C_DEVICE		0x01b6e0
+@@ -163,8 +165,6 @@ struct gp102_volt_cfg {
+ 	bool valid;
+ };
+ 
+-#define GP102_MAX_FAN_COOLERS		8
+-#define GP102_MAX_FAN_POLICIES		8
+ #define GP102_FAN_COOLER_WORDS		(4 + GP102_MAX_FAN_COOLERS * 20)
+ #define GP102_FAN_POLICY_WORDS		(4 + GP102_MAX_FAN_POLICIES * 28)
+ #define GP102_MAX_GPC_VF_POINTS		80
+@@ -203,6 +203,12 @@ struct gp102_pmu {
+ 	bool clk_inited;
+ 	bool pmgr_inited;
+ 	bool fan_inited;
++	u32 fan_policy_slots;
++	u32 fan_policy_mask;
++	bool fan_restore_needed;
++	bool therm_policy_loaded;
++	bool therm_timer_attempted;
++	bool therm_timer_enabled;
+ 	bool stopping;
+ 	bool vf_valid;
+ 	u8 vf_cnt;
+@@ -350,6 +356,7 @@ u32 gp102_pmu_gpc_cur_khz(struct nvkm_pmu *base);
+ int gp102_pmu_gpc_clamp_for_mclk_locked(struct gp102_pmu *pmu);
+ 
+ /* Thermal and fan policy (gp102_therm.c) */
++void gp102_pmu_therm_timer_locked(struct gp102_pmu *pmu, bool enable);
+ void gp102_pmu_fan_init(struct gp102_pmu *pmu);
+ void gp102_pmu_fan_work(struct work_struct *work);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c
+index 3e8f44f..5042dc4 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_power.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "gp102.h"
+ 
++#include <core/option.h>
+ #include <subdev/bios.h>
+ #include <subdev/bios/bit.h>
+ #include <subdev/bios/extdev.h>
+@@ -516,6 +517,13 @@ gp102_pmu_pmgr_init_locked(struct gp102_pmu *pmu)
+ 	}
+ 
+ 	pmu->pmgr_inited = true;
++	/* Experimental: PMU liveness was lost after PMGR init on GP104.
++	 * Keep the separate FAN_LOAD loop independent of this test.
++	 */
++	if (pmu->clk_inited && pmu->fan_inited && pmu->therm_policy_loaded &&
++	    !READ_ONCE(pmu->stopping) &&
++	    nvkm_boolopt(device->cfgopt, "NvThermPolicyTimer", false))
++		gp102_pmu_therm_timer_locked(pmu, true);
+ 	nvkm_info(subdev, "PMU PMGR initialized from VBIOS (ba_cfg=%08x/%08x peak10=%08x/%08x)\n",
+ 		  nvkm_rd32(device, 0x020154), nvkm_rd32(device, 0x020158),
+ 		  nvkm_rd32(device, 0x020170), nvkm_rd32(device, 0x020174));
+@@ -732,4 +740,3 @@ gp102_pmu_tdp_work(struct work_struct *work)
+ 
+ 	gp102_pmu_gpc_volt_apply(pmu, 0, false, "TDP throttle");
+ }
+-
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
+index 7fe7c96..a475e4f 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_therm.c
+@@ -493,6 +493,8 @@ gp102_pmu_fan_init(struct gp102_pmu *pmu)
+ 
+ 	cooler_words = 4 + pmu->fan_cooler_base[1] * 20;
+ 	policy_words = 4 + obj_fan_policy[1] * 28;
++	pmu->fan_policy_slots = obj_fan_policy[1];
++	pmu->fan_policy_mask = obj_fan_policy[2];
+ 
+ 	mutex_lock(&pmu->lock);
+ 	nvkm_kmap(pmu->super_surface);
+@@ -543,6 +545,8 @@ gp102_pmu_fan_init(struct gp102_pmu *pmu)
+ 			   0x00000001, 0, 0, "FAN_LOAD"))
+ 		goto out;
+ 
++	pmu->therm_policy_loaded = has_therm_policy;
++	pmu->fan_restore_needed = false;
+ 	pmu->fan_inited = true;
+ 	nvkm_info(subdev, "PMU THERM/FAN initialized (%u cooler(s), pwm=%08x/%08x)\n",
+ 		  hweight32(pmu->fan_cooler_base[2]),
+@@ -581,7 +585,9 @@ gp102_pmu_fan_work(struct work_struct *work)
+ 	spin_unlock_irqrestore(&pmu->fan_lock, flags);
+ 
+ 	mutex_lock(&pmu->lock);
+-	if (!gp102_pmu_alive_locked(pmu) || !pmu->fan_inited) {
++	/* Initial AUTO already has the base record from FAN_LOAD. */
++	if (READ_ONCE(pmu->stopping) || !gp102_pmu_alive_locked(pmu) ||
++	    !pmu->fan_inited || (!manual && !pmu->fan_restore_needed)) {
+ 		mutex_unlock(&pmu->lock);
+ 		return;
+ 	}
+@@ -615,6 +621,8 @@ gp102_pmu_fan_work(struct work_struct *work)
+ 	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
+ 	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x78, 0x00010c12, 0x00001200,
+ 			     0x00000016, 0, 0, "FAN_COOLER_SET");
++	/* A timed out manual SET might still apply. Allow AUTO retries. */
++	pmu->fan_restore_needed = manual || ret;
+ 	mutex_unlock(&pmu->lock);
+ 
+ 	nvkm_debug(subdev, "PMU FAN_COOLER_SET manual=%d pct=%u ret=%d pwm=%08x/%08x\n",
+@@ -643,3 +651,113 @@ gp102_pmu_fan_set_manual(struct nvkm_pmu *base, bool manual, u32 pct)
+ 	return 0;
+ }
+ 
++/* THERM function 2 schedules class 0x24 separately from FAN_LOAD. */
++void
++gp102_pmu_therm_timer_locked(struct gp102_pmu *pmu, bool enable)
++{
++	struct nvkm_subdev *subdev = &pmu->base.subdev;
++	u32 ctl, seq;
++	int ret;
++
++	lockdep_assert_held(&pmu->lock);
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x28, 0x00010c14, 0x00021400,
++			     enable, 0, 0, enable ? "THERM_TIMER_ON" : "THERM_TIMER_OFF");
++	/* Pair even an uncertain enable (e.g. lost reply) before PMGR unload. */
++	pmu->therm_timer_attempted = enable;
++	pmu->therm_timer_enabled = enable && !ret;
++	if (ret)
++		nvkm_warn(subdev, "PMU THERM policy timer %s failed (%d)\n",
++			  enable ? "enable" : "disable", ret);
++	else
++		nvkm_debug(subdev, "PMU THERM policy timer enabled=%d\n", enable);
++}
++
++static int
++gp102_fan_query_locked(struct gp102_pmu *pmu, bool policy,
++		       struct gp102_pmu_fan_status *st)
++{
++	struct nvkm_memory *ss = pmu->super_surface;
++	u32 off = policy ? GP102_PMU_R580_SS_OFFSET_FAN_POLICY_STATUS :
++			   GP102_PMU_R580_SS_OFFSET_FAN_COOLER_STATUS;
++	u32 slots = policy ? pmu->fan_policy_slots : pmu->fan_cooler_base[1];
++	u32 mask = policy ? pmu->fan_policy_mask : pmu->fan_cooler_base[2];
++	u32 class_id = policy ? 0x17 : 0x16;
++	u32 ctl, seq, i;
++	int ret;
++
++	if (!slots || slots > (policy ? ARRAY_SIZE(st->policy) : ARRAY_SIZE(st->cooler)) ||
++	    !mask || mask >> slots)
++		return -EINVAL;
++
++	/* GET_STATUS uses separate E32 pages. Clear old records so a missing
++	 * writeback cannot be mistaken for a fresh zero RPM measurement.
++	 * gp102_pmu_post flushes the aperture before ringing the doorbell.
++	 */
++	nvkm_kmap(ss);
++	gp102_pmu_mem_zero(ss, off, 0x10 + slots * 0x30);
++	nvkm_wo32(ss, off, (class_id << 16) | 0xff01);
++	nvkm_wo32(ss, off + 4, slots);
++	nvkm_wo32(ss, off + 8, mask);
++	nvkm_done(ss);
++
++	seq = (gp102_pmu_cur_seq(pmu) + 15) & 0xf;
++	ret = gp102_pmu_step(pmu, &seq, &ctl, 0x58, 0x00010c12, 0x00001200,
++			     0x100 | class_id, 0, 0,
++			     policy ? "FAN_POLICY_STATUS" : "FAN_COOLER_STATUS");
++	if (ret)
++		return ret;
++
++	nvkm_kmap(ss);
++	for (i = 0; i < slots; i++) {
++		u32 rec = off + 0x10 + i * 0x30;
++		u8 type;
++
++		if (!(mask & BIT(i)))
++			continue;
++		type = nvkm_ro32(ss, rec);
++		if (type != 1 && (policy || type != 2)) {
++			ret = -EPROTO;
++			break;
++		}
++		if (policy) {
++			st->policy[i].valid = true;
++			st->policy[i].request_rpm = nvkm_ro32(ss, rec + 0x1c);
++			st->policy[i].input_q8 = nvkm_ro32(ss, rec + 0x20);
++			st->policy[i].stop_active = nvkm_ro32(ss, rec + 0x28) & 0xff;
++		} else {
++			st->cooler[i].type = type;
++			st->cooler[i].rpm = nvkm_ro32(ss, rec + 0x0c);
++			st->cooler[i].applied_q16 = nvkm_ro32(ss, rec + 0x10);
++			st->cooler[i].requested_q16 = nvkm_ro32(ss, rec + 0x14);
++			if (type == 2) {
++				st->cooler[i].feedback_rpm = nvkm_ro32(ss, rec + 0x1c);
++				st->cooler[i].target_rpm = nvkm_ro32(ss, rec + 0x20);
++			}
++		}
++	}
++	nvkm_done(ss);
++	return ret;
++}
++
++int
++gp102_pmu_fan_status_get(struct nvkm_pmu *base, struct gp102_pmu_fan_status *st)
++{
++	struct gp102_pmu *pmu;
++	int ret = -ENODEV;
++
++	if (!base || base->func != &gp102_pmu_func)
++		return -EOPNOTSUPP;
++
++	pmu = gp102_pmu(base);
++	mutex_lock(&pmu->lock);
++	if (!READ_ONCE(pmu->stopping) && pmu->fan_inited && gp102_pmu_alive_locked(pmu)) {
++		memset(st, 0, sizeof(*st));
++		st->therm_timer_enabled = pmu->therm_timer_enabled;
++		ret = gp102_fan_query_locked(pmu, false, st);
++		if (!ret)
++			ret = gp102_fan_query_locked(pmu, true, st);
++	}
++	mutex_unlock(&pmu->lock);
++	return ret;
++}
+-- 
+2.47.3
+

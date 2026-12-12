@@ -1,0 +1,180 @@
+From a46c0289f2991265dae2978588e96ba22d506655 Mon Sep 17 00:00:00 2001
+From: Brendan Bycroft <brendan.bycroft@gmail.com>
+Date: Sat, 28 Nov 2026 16:32:15 +1300
+Subject: [PATCH 19/41] drm/nouveau/iccsense: support Pascal PMU-I2C power
+ telemetry on GP104
+
+On Pascal GP104, the INA3221 power monitor sits behind a PMGR I2C bus
+locked to Level-2 security, so direct host I2C probing fails. When
+direct validation fails and a late-booting Level-2 PMU is configured,
+fall back to reading the INA3221 registers via PMU Unit 0x01 I2C RPCs
+and wire gf100_iccsense_new on GP104 so hwmon exposes live board power.
+---
+ nvkm/engine/device/base.c   |  1 +
+ nvkm/subdev/iccsense/base.c | 84 +++++++++++++++++++++++++++----------
+ nvkm/subdev/iccsense/priv.h |  2 +
+ 3 files changed, 64 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+index 692ee9b..d7b6d7c 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+@@ -2144,6 +2144,7 @@ nv134_chipset = {
+ 	.name = "GP104",
+ 	.clk      = { 0x00000001, gp104_clk_new },
+ 	.volt     = { 0x00000001, gp100_volt_new },
++	.iccsense = { 0x00000001, gf100_iccsense_new },
+ 	.acr      = { 0x00000001, gp102_acr_new },
+ 	.bar      = { 0x00000001, gm107_bar_new },
+ 	.bios     = { 0x00000001, nvkm_bios_new },
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
+index f48cdc8..3f74cbc 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/base.c
+@@ -28,7 +28,9 @@
+ #include <subdev/bios/extdev.h>
+ #include <subdev/bios/iccsense.h>
+ #include <subdev/bios/power_budget.h>
++#include <subdev/bios/i2c.h>
+ #include <subdev/i2c.h>
++#include <subdev/pmu.h>
+ 
+ static bool
+ nvkm_iccsense_validate_device(struct i2c_adapter *i2c, u8 addr,
+@@ -47,12 +49,28 @@ nvkm_iccsense_validate_device(struct i2c_adapter *i2c, u8 addr,
+ }
+ 
+ static int
+-nvkm_iccsense_poll_lane(struct i2c_adapter *i2c, u8 addr, u8 shunt_reg,
++nvkm_iccsense_rd16(struct nvkm_iccsense *iccsense,
++		   struct nvkm_iccsense_sensor *sensor, u8 reg)
++{
++	u16 val;
++	int ret;
++
++	if (sensor->use_pmu) {
++		ret = gp102_pmu_i2c_rd16(iccsense->subdev.device->pmu,
++					 sensor->pmu_port, sensor->addr, reg, &val);
++		return ret ? ret : (int)val;
++	}
++	return nv_rd16i2cr(sensor->i2c, sensor->addr, reg);
++}
++
++static int
++nvkm_iccsense_poll_lane(struct nvkm_iccsense *iccsense,
++			struct nvkm_iccsense_sensor *sensor, u8 shunt_reg,
+ 			u8 shunt_shift, u8 bus_reg, u8 bus_shift, u32 shunt_uohm,
+ 			u16 lsb)
+ {
+-	int vshunt = nv_rd16i2cr(i2c, addr, shunt_reg);
+-	int vbus = nv_rd16i2cr(i2c, addr, bus_reg);
++	int vshunt = nvkm_iccsense_rd16(iccsense, sensor, shunt_reg);
++	int vbus = nvkm_iccsense_rd16(iccsense, sensor, bus_reg);
+ 
+ 	if (vshunt < 0 || vbus < 0)
+ 		return -EINVAL;
+@@ -70,7 +88,7 @@ nvkm_iccsense_ina2x9_read(struct nvkm_iccsense *iccsense,
+                           struct nvkm_iccsense_rail *rail,
+ 			  u8 shunt_reg, u8 bus_reg)
+ {
+-	return nvkm_iccsense_poll_lane(rail->sensor->i2c, rail->sensor->addr,
++	return nvkm_iccsense_poll_lane(iccsense, rail->sensor,
+ 				       shunt_reg, 0, bus_reg, 3, rail->uohm,
+ 				       10 * 4);
+ }
+@@ -93,7 +111,7 @@ static int
+ nvkm_iccsense_ina3221_read(struct nvkm_iccsense *iccsense,
+ 			   struct nvkm_iccsense_rail *rail)
+ {
+-	return nvkm_iccsense_poll_lane(rail->sensor->i2c, rail->sensor->addr,
++	return nvkm_iccsense_poll_lane(iccsense, rail->sensor,
+ 				       1 + (rail->idx * 2), 3,
+ 				       2 + (rail->idx * 2), 3, rail->uohm,
+ 				       40 * 8);
+@@ -104,6 +122,9 @@ nvkm_iccsense_sensor_config(struct nvkm_iccsense *iccsense,
+ 		            struct nvkm_iccsense_sensor *sensor)
+ {
+ 	struct nvkm_subdev *subdev = &iccsense->subdev;
++
++	if (sensor->use_pmu)
++		return;
+ 	nvkm_trace(subdev, "write config of extdev %i: 0x%04x\n", sensor->id, sensor->config);
+ 	nv_wr16i2cr(sensor->i2c, sensor->addr, 0x00, sensor->config);
+ }
+@@ -183,25 +204,42 @@ nvkm_iccsense_create_sensor(struct nvkm_iccsense *iccsense, u8 id)
+ 		return NULL;
+ 
+ 	addr = extdev.addr >> 1;
+-	if (!nvkm_iccsense_validate_device(&i2c_bus->i2c, addr,
+-					   extdev.type)) {
+-		iccsense->data_valid = false;
+-		nvkm_warn(subdev, "found invalid sensor id: %i, power reading"
+-			  "might be invalid\n", id);
+-		return NULL;
+-	}
+-
+-	sensor = kmalloc(sizeof(*sensor), GFP_KERNEL);
+-	if (!sensor)
+-		return NULL;
++	{
++		bool use_pmu = false;
++		u8 pmu_port = 0;
++
++		if (!nvkm_iccsense_validate_device(&i2c_bus->i2c, addr, extdev.type)) {
++			struct dcb_i2c_entry ccbE;
++
++			if (nvkm_pmu_has_boot_late(subdev->device->pmu) &&
++			    !dcb_i2c_parse(bios, i2c_bus->id, &ccbE) &&
++			    ccbE.type == DCB_I2C_PMGR &&
++			    ccbE.drive != DCB_I2C_UNUSED) {
++				use_pmu = true;
++				pmu_port = ccbE.drive;
++			} else {
++				iccsense->data_valid = false;
++				nvkm_warn(subdev,
++					  "found invalid sensor id: %i, power reading might be invalid\n",
++					  id);
++				return NULL;
++			}
++		}
+ 
+-	list_add_tail(&sensor->head, &iccsense->sensors);
+-	sensor->id = id;
+-	sensor->type = extdev.type;
+-	sensor->i2c = &i2c_bus->i2c;
+-	sensor->addr = addr;
+-	sensor->config = 0x0;
+-	return sensor;
++		sensor = kmalloc(sizeof(*sensor), GFP_KERNEL);
++		if (!sensor)
++			return NULL;
++
++		list_add_tail(&sensor->head, &iccsense->sensors);
++		sensor->id = id;
++		sensor->type = extdev.type;
++		sensor->i2c = &i2c_bus->i2c;
++		sensor->addr = addr;
++		sensor->config = 0x0;
++		sensor->use_pmu = use_pmu;
++		sensor->pmu_port = pmu_port;
++		return sensor;
++	}
+ }
+ 
+ static struct nvkm_iccsense_sensor*
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/priv.h b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/priv.h
+index c702e3b..a073d32 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/iccsense/priv.h
+@@ -12,6 +12,8 @@ struct nvkm_iccsense_sensor {
+ 	struct i2c_adapter *i2c;
+ 	u8 addr;
+ 	u16 config;
++	bool use_pmu;
++	u8 pmu_port;
+ };
+ 
+ struct nvkm_iccsense_rail {
+-- 
+2.47.3
+
